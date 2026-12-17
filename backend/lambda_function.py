@@ -8,16 +8,17 @@ import hmac
 import json
 import logging
 import os
+import re
 import uuid
 from typing import Any
 
 import boto3
 from boto3.dynamodb.conditions import Attr
+from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
 
 LOG = logging.getLogger()
 LOG.setLevel(logging.INFO)
-TABLE_NAME = os.environ.get("TABLE_NAME")
 CATEGORIES = {"Blankets", "Jackets", "Sweaters", "Gloves", "Socks"}
 LOCALITIES = {"Gomti Nagar", "Aliganj", "Hazratganj", "Indira Nagar", "Alambagh", "Chowk"}
 URGENCIES = {"HIGH", "MEDIUM", "LOW"}
@@ -42,25 +43,53 @@ def json_safe(value: Any) -> Any:
     return value
 
 
+_DDB_SERIALIZER = TypeSerializer()
+
+
 def av(value: Any) -> dict[str, Any]:
-    """Convert Python values into DynamoDB AttributeValue form for transactions."""
-    if value is None:
-        return {"NULL": True}
-    if isinstance(value, bool):
-        return {"BOOL": value}
-    if isinstance(value, (int, float, decimal.Decimal)):
-        return {"N": str(value)}
-    if isinstance(value, str):
-        return {"S": value}
-    if isinstance(value, list):
-        return {"L": [av(item) for item in value]}
-    if isinstance(value, dict):
-        return {"M": {str(k): av(v) for k, v in value.items()}}
-    raise TypeError(f"Unsupported DynamoDB value: {type(value).__name__}")
+    """Serialize one native Python value once for the low-level DynamoDB client."""
+    return _DDB_SERIALIZER.serialize(value)
 
 
 def item_av(item: dict[str, Any]) -> dict[str, Any]:
     return {key: av(value) for key, value in item.items()}
+
+
+def expression_values(values: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {name: av(value) for name, value in values.items()}
+
+
+def sanitize_validation_message(message: Any) -> str:
+    if not isinstance(message, str) or not message:
+        return "No validation message supplied"
+    message = re.sub(r"(['\"]).*?\1", "[value]", message)
+    message = re.sub(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", "[redacted]", message)
+    message = re.sub(r"(?i)(x-demo-key|authorization|api[_-]?key|secret|token|password|credential)\s*[:=]\s*\S+", r"\1=[redacted]", message)
+    message = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[redacted]", message)
+    message = re.sub(r"(?<!\d)(?:\+91[ -]?)?[6-9]\d{9}(?!\d)", "[redacted]", message)
+    message = re.sub(r"\b[A-Fa-f0-9]{32,}\b", "[redacted]", message)
+    message = re.sub(r"[\r\n\t]+", " ", message)
+    return " ".join(message.split())[:240]
+
+
+def log_transaction_cancellation(exc: ClientError, operation: str) -> None:
+    reasons = exc.response.get("CancellationReasons", [])
+    if not reasons:
+        # Some botocore responses expose the ordered codes only in Error.Message.
+        error_message = exc.response.get("Error", {}).get("Message", "")
+        if "cancellation reason" in error_message.lower():
+            match = re.search(r"\[([A-Za-z][A-Za-z0-9]*(?:\s*,\s*[A-Za-z][A-Za-z0-9]*)*)\]", error_message)
+            if match:
+                reasons = [{"Code": code.strip()} for code in match.group(1).split(",")]
+    failures = [(index, reason) for index, reason in enumerate(reasons) if reason.get("Code") not in {None, "None"}]
+    if not failures:
+        code = exc.response.get("Error", {}).get("Code", "unknown")
+        LOG.error("DynamoDB transaction canceled operation=%s code=%s; no per-item cancellation reasons returned", operation, code)
+        return
+    for index, reason in failures:
+        code = reason.get("Code", "unknown")
+        message = sanitize_validation_message(reason.get("Message"))
+        LOG.error("DynamoDB transaction canceled operation=%s item_index=%d code=%s validation=%s", operation, index, code, message)
 
 
 def response(status: int, payload: dict[str, Any]) -> dict[str, Any]:
@@ -76,9 +105,10 @@ class APIError(Exception):
 
 class WarmLinkService:
     """Thin service over the configured DynamoDB table and its low-level client."""
-    def __init__(self, table: Any, client: Any):
+    def __init__(self, table: Any, client: Any, table_name: str):
         self.table = table
         self.client = client
+        self.table_name = table_name
 
     def scan_entities(self, entity: str) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -177,11 +207,39 @@ class WarmLinkService:
         delivery = {"id": new_id("DELIVERY"), "entityType": "DELIVERY", "donationId": donation_id, "requestId": request_id, "donor": donation["donor"], "ngo": request["ngo"], "category": donation["category"], "quantity": allocated, "allocatedQuantity": allocated, "surplusQuantity": surplus, "pickupLocality": donation["locality"], "destinationLocality": request["locality"], "reservedAt": timestamp, "status": "RESERVED"}
         try:
             self.client.transact_write_items(TransactItems=[
-                {"Update": {"TableName": TABLE_NAME, "Key": {"id": {"S": donation_id}}, "UpdateExpression": "SET #status = :reserved, allocatedQuantity = :allocated, surplusQuantity = :surplus", "ConditionExpression": "#status = :available AND quantity = :expected AND category = :category", "ExpressionAttributeNames": {"#status": "status"}, "ExpressionAttributeValues": {":reserved": {"S": "RESERVED"}, ":available": {"S": "AVAILABLE"}, ":expected": {"N": str(dq)}, ":category": {"S": donation["category"]}, ":allocated": {"N": str(allocated)}, ":surplus": {"N": str(surplus)}}}},
-                {"Update": {"TableName": TABLE_NAME, "Key": {"id": {"S": request_id}}, "UpdateExpression": "SET #status = :reserved, allocatedQuantity = :allocated", "ConditionExpression": "#status = :open AND quantity = :expected AND category = :category", "ExpressionAttributeNames": {"#status": "status"}, "ExpressionAttributeValues": {":reserved": {"S": "RESERVED"}, ":open": {"S": "OPEN"}, ":expected": {"N": str(rq)}, ":category": {"S": request["category"]}, ":allocated": {"N": str(allocated)}}}},
-                {"Put": {"TableName": TABLE_NAME, "Item": item_av(delivery), "ConditionExpression": "attribute_not_exists(id)"}},
+                {"Update": {
+                    "TableName": self.table_name,
+                    "Key": {"id": av(donation_id)},
+                    "UpdateExpression": "SET #status = :reserved, #allocated = :allocated, #surplus = :surplus",
+                    "ConditionExpression": "#status = :available AND #quantity = :expected AND #category = :category",
+                    "ExpressionAttributeNames": {
+                        "#status": "status", "#allocated": "allocatedQuantity",
+                        "#surplus": "surplusQuantity", "#quantity": "quantity", "#category": "category",
+                    },
+                    "ExpressionAttributeValues": expression_values({
+                        ":reserved": "RESERVED", ":available": "AVAILABLE", ":expected": dq,
+                        ":category": donation["category"], ":allocated": allocated, ":surplus": surplus,
+                    }),
+                }},
+                {"Update": {
+                    "TableName": self.table_name,
+                    "Key": {"id": av(request_id)},
+                    "UpdateExpression": "SET #status = :reserved, #allocated = :allocated",
+                    "ConditionExpression": "#status = :open AND #quantity = :expected AND #category = :category",
+                    "ExpressionAttributeNames": {
+                        "#status": "status", "#allocated": "allocatedQuantity",
+                        "#quantity": "quantity", "#category": "category",
+                    },
+                    "ExpressionAttributeValues": expression_values({
+                        ":reserved": "RESERVED", ":open": "OPEN", ":expected": rq,
+                        ":category": request["category"], ":allocated": allocated,
+                    }),
+                }},
+                {"Put": {"TableName": self.table_name, "Item": item_av(delivery), "ConditionExpression": "attribute_not_exists(#id)", "ExpressionAttributeNames": {"#id": "id"}}},
             ])
         except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "TransactionCanceledException":
+                log_transaction_cancellation(exc, "reserve")
             if exc.response.get("Error", {}).get("Code") in {"TransactionCanceledException", "ConditionalCheckFailedException"}:
                 raise APIError(409, "Donation or request was reserved by another action") from exc
             raise
@@ -200,11 +258,48 @@ class WarmLinkService:
         delivered_at = utc_now()
         try:
             self.client.transact_write_items(TransactItems=[
-                {"Update": {"TableName": TABLE_NAME, "Key": {"id": {"S": delivery["donationId"]}}, "UpdateExpression": "SET #status = :delivered", "ConditionExpression": "#status = :reserved AND allocatedQuantity = :allocated AND surplusQuantity = :surplus", "ExpressionAttributeNames": {"#status": "status"}, "ExpressionAttributeValues": {":delivered": {"S": "DELIVERED"}, ":reserved": {"S": "RESERVED"}, ":allocated": {"N": str(int(delivery["allocatedQuantity"]))}, ":surplus": {"N": str(int(delivery["surplusQuantity"]))}}}},
-                {"Update": {"TableName": TABLE_NAME, "Key": {"id": {"S": delivery["requestId"]}}, "UpdateExpression": "SET #status = :fulfilled", "ConditionExpression": "#status = :reserved AND allocatedQuantity = :allocated", "ExpressionAttributeNames": {"#status": "status"}, "ExpressionAttributeValues": {":fulfilled": {"S": "FULFILLED"}, ":reserved": {"S": "RESERVED"}, ":allocated": {"N": str(int(delivery["allocatedQuantity"]))}}}},
-                {"Update": {"TableName": TABLE_NAME, "Key": {"id": {"S": delivery_id}}, "UpdateExpression": "SET #status = :delivered, deliveredAt = :at", "ConditionExpression": "#status = :reserved AND allocatedQuantity = :allocated", "ExpressionAttributeNames": {"#status": "status"}, "ExpressionAttributeValues": {":delivered": {"S": "DELIVERED"}, ":reserved": {"S": "RESERVED"}, ":allocated": {"N": str(int(delivery["allocatedQuantity"]))}, ":at": {"S": delivered_at}}}},
+                {"Update": {
+                    "TableName": self.table_name,
+                    "Key": {"id": av(delivery["donationId"])},
+                    "UpdateExpression": "SET #status = :delivered",
+                    "ConditionExpression": "#status = :reserved AND #allocated = :allocated AND #surplus = :surplus",
+                    "ExpressionAttributeNames": {
+                        "#status": "status", "#allocated": "allocatedQuantity", "#surplus": "surplusQuantity",
+                    },
+                    "ExpressionAttributeValues": expression_values({
+                        ":delivered": "DELIVERED", ":reserved": "RESERVED",
+                        ":allocated": int(delivery["allocatedQuantity"]),
+                        ":surplus": int(delivery["surplusQuantity"]),
+                    }),
+                }},
+                {"Update": {
+                    "TableName": self.table_name,
+                    "Key": {"id": av(delivery["requestId"])},
+                    "UpdateExpression": "SET #status = :fulfilled",
+                    "ConditionExpression": "#status = :reserved AND #allocated = :allocated",
+                    "ExpressionAttributeNames": {"#status": "status", "#allocated": "allocatedQuantity"},
+                    "ExpressionAttributeValues": expression_values({
+                        ":fulfilled": "FULFILLED", ":reserved": "RESERVED",
+                        ":allocated": int(delivery["allocatedQuantity"]),
+                    }),
+                }},
+                {"Update": {
+                    "TableName": self.table_name,
+                    "Key": {"id": av(delivery_id)},
+                    "UpdateExpression": "SET #status = :delivered, #deliveredAt = :at",
+                    "ConditionExpression": "#status = :reserved AND #allocated = :allocated",
+                    "ExpressionAttributeNames": {
+                        "#status": "status", "#deliveredAt": "deliveredAt", "#allocated": "allocatedQuantity",
+                    },
+                    "ExpressionAttributeValues": expression_values({
+                        ":delivered": "DELIVERED", ":reserved": "RESERVED",
+                        ":allocated": int(delivery["allocatedQuantity"]), ":at": delivered_at,
+                    }),
+                }},
             ])
         except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "TransactionCanceledException":
+                log_transaction_cancellation(exc, "deliver")
             if exc.response.get("Error", {}).get("Code") in {"TransactionCanceledException", "ConditionalCheckFailedException"}:
                 raise APIError(409, "Delivery was completed by another action") from exc
             raise
@@ -280,11 +375,13 @@ class WarmLinkService:
         if missing:
             try:
                 self.client.transact_write_items(TransactItems=[
-                    {"Put": {"TableName": TABLE_NAME, "Item": item_av(item), "ConditionExpression": "attribute_not_exists(id)"}}
+                    {"Put": {"TableName": self.table_name, "Item": item_av(item), "ConditionExpression": "attribute_not_exists(#id)", "ExpressionAttributeNames": {"#id": "id"}}}
                     for item in missing
                 ])
                 inserted = len(missing)
             except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") == "TransactionCanceledException":
+                    log_transaction_cancellation(exc, "seed_demo")
                 if exc.response.get("Error", {}).get("Code") != "TransactionCanceledException":
                     raise
                 # A concurrent seed may have inserted these deterministic IDs first.
@@ -341,9 +438,12 @@ def parse_body(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def get_service() -> WarmLinkService:
-    dynamodb = boto3.resource("dynamodb")
-    table = dynamodb.Table(os.environ["TABLE_NAME"])
-    return WarmLinkService(table, dynamodb.meta.client)
+    session = boto3.session.Session()
+    dynamodb = session.resource("dynamodb")
+    table_name = os.environ["TABLE_NAME"]
+    table = dynamodb.Table(table_name)
+    client = session.client("dynamodb")
+    return WarmLinkService(table, client, table_name)
 
 
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
@@ -416,8 +516,10 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     except APIError as exc:
         return response(exc.status, {"error": "request_error", "message": exc.message})
     except ClientError as exc:
-        LOG.exception("DynamoDB operation failed (%s)", exc.response.get("Error", {}).get("Code", "unknown"))
+        code = exc.response.get("Error", {}).get("Code", "unknown")
+        message = sanitize_validation_message(exc.response.get("Error", {}).get("Message"))
+        LOG.error("DynamoDB operation failed code=%s message=%s", code, message)
         return response(500, {"error": "internal_error", "message": "The request could not be completed"})
-    except Exception:
-        LOG.exception("Unhandled WarmLink API error")
+    except Exception as exc:
+        LOG.error("Unhandled WarmLink API error type=%s", type(exc).__name__)
         return response(500, {"error": "internal_error", "message": "The request could not be completed"})

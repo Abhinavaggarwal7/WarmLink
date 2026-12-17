@@ -1,12 +1,10 @@
 # WarmLink Lambda API
 
-Phase 2 backend for the Lucknow WarmLink demo. This service uses the existing `WarmLink` DynamoDB table. It creates no resources and makes no public endpoint configuration. The frontend remains on localStorage until Phase 3.
+WarmLink's Python Lambda backend for the Lucknow demo. It uses the existing `WarmLink` DynamoDB table. The React frontend currently calls it through the local Vite server middleware using the AWS SDK for JavaScript; no API Gateway or Lambda Function URL is used by that integration. The local middleware is documented in the repository [README](../README.md).
 
 ## Invocation
 
-Configure the Lambda Function URL to require **AWS_IAM** authentication. The application handler also requires `X-Demo-Key`; both controls must pass. Do not choose unauthenticated (`NONE`) Function URL access for a real deployment. This handler does not set broad CORS permissions; if a later browser integration needs CORS, allow only the exact trusted frontend origin in Function URL configuration.
-
-Send one JSON object to the single `POST /` endpoint. Lambda Function URL payload format **2.0** is supported. The same operations can be run in the Lambda console with a v2-shaped event or a direct event containing `action`, `headers`, and `body`.
+The local Vite middleware invokes the configured Lambda function with AWS SDK `InvokeCommand` and a `RequestResponse` invocation. It constructs an event using Lambda Function URL payload format **2.0** fields, but it does not require a Function URL or API Gateway. The Lambda application handler requires `X-Demo-Key`. The same operations can be run in the Lambda console with a v2-shaped event or a direct event containing `action`, `headers`, and `body`.
 
 Common headers:
 
@@ -168,8 +166,8 @@ IAM authorizes the `Put` and `Update` members inside `TransactWriteItems` throug
 2. Copy all of `lambda_function.py` into the inline editor. Set handler to `lambda_function.lambda_handler`.
 3. Set `TABLE_NAME` and `DEMO_KEY` in Lambda environment variables. Store a high-entropy key and keep it out of source control and logs.
 4. Verify the role has the listed underlying item actions on the existing table ARN. Do not add a `dynamodb:TransactWriteItems` action; AWS evaluates transaction members using `PutItem` and `UpdateItem` permissions.
-5. For a Function URL, keep authorization set to `AWS_IAM`; do not enable unauthenticated public access. The signed IAM request still needs the `X-Demo-Key` header. No AWS resources are created by this project and no deployment was performed here.
-6. Run console tests below by replacing the placeholder header with a temporary test value matching `DEMO_KEY`. Console tests invoke the Lambda directly and do not need Function URL IAM signing.
+5. The local frontend caller must already have permission to invoke this function. No API Gateway or Function URL is required for the Vite integration.
+6. Run console tests below by replacing the placeholder header with a temporary test value matching `DEMO_KEY`. Console tests invoke the Lambda directly.
 
 **Dashboard test event**
 

@@ -1,29 +1,96 @@
-const KEY = 'warmlink-demo-v1';
-const now = Date.now();
-const seed = {
-  donations:[
-  ['d1','Asha Verma','Blankets',24,'Gomti Nagar','AVAILABLE',now-86400000*8],['d2','Rahul Mehta','Jackets',12,'Aliganj','AVAILABLE',now-86400000*7],['d3','Nisha Kapoor','Sweaters',18,'Hazratganj','AVAILABLE',now-86400000*6],['d4','Green Steps Collective','Blankets',15,'Indira Nagar','AVAILABLE',now-86400000*5],['d5','Kabir Singh','Gloves',30,'Alambagh','AVAILABLE',now-86400000*4],['d6','Meera Joshi','Socks',40,'Chowk','AVAILABLE',now-86400000*3],['d7','Anonymous donor','Jackets',10,'Gomti Nagar','RESERVED',now-86400000*2],['d8','Sana Ali','Blankets',8,'Chowk','DELIVERED',now-86400000*10],['d9','Aditya Rao','Sweaters',9,'Indira Nagar','DELIVERED',now-86400000*9],['d10','Ritu Sharma','Socks',14,'Hazratganj','AVAILABLE',now-86400000]
- ].map(([id,donor,category,quantity,locality,status,createdAt])=>({id,donor,category,quantity,locality,status,createdAt,allocatedQuantity:status==='DELIVERED'?(id==='d8'?8:9):(status==='RESERVED'?10:0),surplusQuantity:0})),
- requests:[
-  ['r1','Sahara Community Shelter','Blankets',20,'Gomti Nagar','HIGH','OPEN',now-86400000*7],['r2','Nayi Disha NGO','Jackets',10,'Aliganj','HIGH','RESERVED',now-86400000*6],['r3','Umeed Foundation','Sweaters',9,'Indira Nagar','MEDIUM','FULFILLED',now-86400000*5],['r4','City Night Shelter','Blankets',8,'Chowk','HIGH','FULFILLED',now-86400000*4],['r5','Apna Ghar Trust','Gloves',25,'Alambagh','MEDIUM','OPEN',now-86400000*3],['r6','Seva Children’s Home','Socks',35,'Chowk','LOW','OPEN',now-86400000*2],['r7','Roshan Raat Initiative','Jackets',14,'Chowk','HIGH','OPEN',now-86400000],['r8','Aasra Women’s Shelter','Blankets',30,'Alambagh','MEDIUM','OPEN',now-3600000]
- ].map(([id,ngo,category,quantity,locality,urgency,status,createdAt])=>({id,ngo,category,quantity,locality,urgency,status,createdAt})),
- deliveries:[
-  {id:'x0',donationId:'d7',requestId:'r2',donor:'Anonymous donor',ngo:'Nayi Disha NGO',category:'Jackets',quantity:10,allocatedQuantity:10,surplusQuantity:0,pickupLocality:'Gomti Nagar',destinationLocality:'Aliganj',reservedAt:now-86400000*2,status:'IN TRANSIT'},
-  {id:'x1',donationId:'d8',requestId:'r4',donor:'Sana Ali',ngo:'City Night Shelter',category:'Blankets',quantity:8,allocatedQuantity:8,surplusQuantity:0,pickupLocality:'Chowk',destinationLocality:'Chowk',reservedAt:now-86400000*10,status:'DELIVERED'},
-  {id:'x2',donationId:'d9',requestId:'r3',donor:'Aditya Rao',ngo:'Umeed Foundation',category:'Sweaters',quantity:9,pickupLocality:'Indira Nagar',destinationLocality:'Indira Nagar',reservedAt:now-86400000*9,status:'DELIVERED'}
- ], activity:[{id:'a1',text:'Demo delivery completed to City Night Shelter',at:now-86400000*10},{id:'a2',text:'Demo delivery completed to Umeed Foundation',at:now-86400000*9},{id:'a3',text:'14 pairs of socks donated in Hazratganj',at:now-86400000}]
-};
-const clone = x => JSON.parse(JSON.stringify(x));
-function repairReservedDemoDonation(state){const d=state.donations.find(x=>x.id==='d7'&&x.status==='RESERVED'),r=state.requests.find(x=>x.id==='r2');if(!d||!r||!['OPEN','RESERVED'].includes(r.status)||state.deliveries.some(x=>x.donationId===d.id)||d.category!==r.category||d.quantity<r.quantity)return false;const at=Date.now(),allocatedQuantity=r.quantity;d.allocatedQuantity=allocatedQuantity;d.surplusQuantity=d.quantity-allocatedQuantity;r.status='RESERVED';r.allocatedQuantity=allocatedQuantity;state.deliveries.unshift({id:'x0',donationId:d.id,requestId:r.id,donor:d.donor,ngo:r.ngo,category:d.category,quantity:allocatedQuantity,allocatedQuantity,surplusQuantity:d.surplusQuantity,pickupLocality:d.locality,destinationLocality:r.locality,reservedAt:at,status:'IN TRANSIT'});if(!Array.isArray(state.activity))state.activity=[];state.activity.unshift({id:'a0',text:`${d.donor} matched with ${r.ngo} for ${allocatedQuantity} ${d.category.toLowerCase()}`,at});return true}
-function read(){ try { const v=JSON.parse(localStorage.getItem(KEY)); if(v&&v.donations&&v.requests&&v.deliveries){if(repairReservedDemoDonation(v))localStorage.setItem(KEY,JSON.stringify(v));return v;} } catch {} localStorage.setItem(KEY,JSON.stringify(seed)); return clone(seed); }
-function write(v){ localStorage.setItem(KEY,JSON.stringify(v)); return clone(v); }
-const wait = () => new Promise(r=>setTimeout(r,100));
-export async function getState(){await wait();return read()}
-export async function resetDemo(){await wait();localStorage.setItem(KEY,JSON.stringify(seed));return clone(seed)}
-export async function addDonation(data){await wait();const s=read();const d={...data,id:crypto.randomUUID(),status:'AVAILABLE',createdAt:Date.now()};s.donations.unshift(d);s.activity.unshift({id:crypto.randomUUID(),text:`${d.quantity} ${d.category.toLowerCase()} donated by ${d.donor}`,at:Date.now()});return write(s)}
-export async function addRequest(data){await wait();const s=read();const q={...data,id:crypto.randomUUID(),status:'OPEN',createdAt:Date.now()};s.requests.unshift(q);s.activity.unshift({id:crypto.randomUUID(),text:`${q.ngo} requested ${q.quantity} ${q.category.toLowerCase()}`,at:Date.now()});return write(s)}
-export async function reserveMatch(donationId,requestId){await wait();const s=read();const d=s.donations.find(x=>x.id===donationId),q=s.requests.find(x=>x.id===requestId);if(!d||!q||d.status!=='AVAILABLE'||q.status!=='OPEN'||d.category!==q.category||d.quantity<q.quantity)throw new Error('This recommendation is no longer available. Refresh and choose another match.');const delivery={id:crypto.randomUUID(),donationId,requestId,donor:d.donor,ngo:q.ngo,category:d.category,quantity:q.quantity,pickupLocality:d.locality,destinationLocality:q.locality,reservedAt:Date.now(),status:'IN TRANSIT'};d.status='RESERVED';q.status='RESERVED';s.deliveries.unshift(delivery);s.activity.unshift({id:crypto.randomUUID(),text:`${d.donor} matched with ${q.ngo} for ${q.quantity} ${q.category.toLowerCase()}`,at:Date.now()});return write(s)}
-export async function markDelivered(id){await wait();const s=read();const x=s.deliveries.find(y=>y.id===id);if(!x||x.status==='DELIVERED')throw new Error('Delivery could not be updated.');x.status='DELIVERED';const d=s.donations.find(y=>y.id===x.donationId),q=s.requests.find(y=>y.id===x.requestId);if(d)d.status='DELIVERED';if(q)q.status='FULFILLED';s.activity.unshift({id:crypto.randomUUID(),text:`Delivery to ${x.ngo} marked complete`,at:Date.now()});return write(s)}
-export const localities=['Gomti Nagar','Aliganj','Hazratganj','Indira Nagar','Alambagh','Chowk'];
-export const categories=['Blankets','Jackets','Sweaters','Gloves','Socks'];
-export const matchDonations = s => {const ds=s.donations.filter(d=>d.status==='AVAILABLE'),rs=s.requests.filter(r=>r.status==='OPEN'); const options=[];for(const r of rs)for(const d of ds)if(d.category===r.category&&d.quantity>=r.quantity)options.push({d,r,score:(r.urgency==='HIGH'?100:r.urgency==='MEDIUM'?50:0)+(d.locality===r.locality?20:0)-((d.quantity-r.quantity)/100)});options.sort((a,b)=>b.score-a.score||a.r.createdAt-b.r.createdAt||a.d.quantity-a.r.quantity);const usedD=new Set(),usedR=new Set(),out=[];for(const x of options)if(!usedD.has(x.d.id)&&!usedR.has(x.r.id)){usedD.add(x.d.id);usedR.add(x.r.id);out.push(x)}return out};
+export const localities = [
+  'Gomti Nagar',
+  'Aliganj',
+  'Hazratganj',
+  'Indira Nagar',
+  'Alambagh',
+  'Chowk',
+];
+
+export const categories = ['Blankets', 'Jackets', 'Sweaters', 'Gloves', 'Socks'];
+
+const pendingReads = new Map();
+
+export class ApiError extends Error {
+  constructor(message, { status = 0, code = 'network_error', connected = false } = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.connected = connected;
+  }
+}
+
+async function post(action, fields = {}, onConnected) {
+  let response;
+  try {
+    response = await fetch('/api', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, ...fields }),
+    });
+  } catch {
+    throw new ApiError('Could not reach the local API. Check that the Vite server is running and try again.');
+  }
+
+  const connected = response.headers.get('X-WarmLink-Connected') === 'true';
+  if (connected) onConnected?.();
+
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new ApiError('The local API returned an invalid response.', {
+      status: response.status,
+      code: 'invalid_response',
+      connected,
+    });
+  }
+
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new ApiError('The local API returned an invalid response.', {
+      status: response.status,
+      code: 'invalid_response',
+      connected,
+    });
+  }
+  if (!response.ok) {
+    const messages = {
+      401: 'Backend authentication failed. Check DEMO_KEY in frontend/.env.local.',
+      409: payload.message || 'This record changed. The latest data has been refreshed.',
+      503: payload.code === 'aws_session_expired'
+        ? payload.message
+        : payload.message || 'The AWS integration is not configured.',
+    };
+    throw new ApiError(messages[response.status] || payload.message || 'The request could not be completed.', {
+      status: response.status,
+      code: payload.error || 'api_error',
+      connected,
+    });
+  }
+  return payload;
+}
+
+function read(action, onConnected) {
+  const existing = pendingReads.get(action);
+  if (existing) {
+    if (onConnected) existing.listeners.add(onConnected);
+    return existing.promise;
+  }
+  const entry = { listeners: new Set(onConnected ? [onConnected] : []), promise: null };
+  entry.promise = post(action, {}, () => entry.listeners.forEach((listener) => listener()))
+    .finally(() => pendingReads.delete(action));
+  pendingReads.set(action, entry);
+  return entry.promise;
+}
+
+export const getDashboard = (onConnected) => read('dashboard', onConnected);
+export const getDonations = (onConnected) => read('get_donations', onConnected);
+export const getRequests = (onConnected) => read('get_requests', onConnected);
+export const getMatches = (onConnected) => read('matches', onConnected);
+export const getDeliveries = (onConnected) => read('get_deliveries', onConnected);
+
+export const addDonation = (data, onConnected) => post('add_donation', data, onConnected);
+export const addRequest = (data, onConnected) => post('add_request', data, onConnected);
+export const reserveMatch = (donationId, requestId, onConnected) => post('reserve', { donationId, requestId }, onConnected);
+export const markDelivered = (deliveryId, onConnected) => post('deliver', { deliveryId }, onConnected);

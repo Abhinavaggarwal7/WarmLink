@@ -1,35 +1,18 @@
-"""Local backend unit tests; all DynamoDB and boto3 interactions are mocked."""
+"""Backend tests using in-memory records and boto3's offline Stubber."""
 import importlib.util
 import json
 import pathlib
-import sys
 import threading
-import types
 import unittest
+import boto3
+from boto3.dynamodb.conditions import Attr
+from boto3.dynamodb.types import TypeSerializer
+from botocore.exceptions import ClientError
+from botocore.stub import ANY, Stubber
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-
-# boto3 is supplied by Lambda in production. Provide import-compatible test doubles here.
-boto3 = types.ModuleType("boto3")
-boto3.resource = lambda *_a, **_kw: None
-boto3.dynamodb = types.ModuleType("boto3.dynamodb")
-conditions = types.ModuleType("boto3.dynamodb.conditions")
-class Attr:
-    def __init__(self, name): self.name = name
-    def eq(self, value): return (self.name, value)
-conditions.Attr = Attr
-boto3.dynamodb.conditions = conditions
-botocore = types.ModuleType("botocore")
-botocore.exceptions = types.ModuleType("botocore.exceptions")
-class ClientError(Exception):
-    def __init__(self, response, operation_name):
-        self.response = response
-        self.operation_name = operation_name
-        super().__init__(response["Error"].get("Message", "ClientError"))
-botocore.exceptions.ClientError = ClientError
-sys.modules.update({"boto3": boto3, "boto3.dynamodb": boto3.dynamodb, "boto3.dynamodb.conditions": conditions, "botocore": botocore, "botocore.exceptions": botocore.exceptions})
 
 spec = importlib.util.spec_from_file_location("warmlink_lambda", ROOT / "backend" / "lambda_function.py")
 backend = importlib.util.module_from_spec(spec)
@@ -52,7 +35,9 @@ class MemoryTable:
         with self.lock:
             rows = sorted(self.rows.values(), key=lambda row: row["id"])
             expression = kwargs.get("FilterExpression")
-            if isinstance(expression, tuple): rows = [row for row in rows if row.get(expression[0]) == expression[1]]
+            if expression is not None:
+                path, expected = expression.get_expression()["values"]
+                rows = [row for row in rows if row.get(path.name) == expected]
             start = kwargs.get("ExclusiveStartKey", {}).get("id")
             if start:
                 rows = [row for row in rows if row["id"] > start]
@@ -120,7 +105,7 @@ class BackendTests(unittest.TestCase):
     def setUp(self):
         self.table = MemoryTable()
         self.client = MemoryClient(self.table)
-        self.service = backend.WarmLinkService(self.table, self.client)
+        self.service = backend.WarmLinkService(self.table, self.client, "WarmLink")
 
     def add_d(self, id, category="Blankets", quantity=10, locality="Chowk", status="AVAILABLE", created="2026-12-01T00:00:00Z"):
         self.table.put_item(Item={"id": id, "entityType": "DONATION", "donor": id, "category": category, "quantity": quantity, "locality": locality, "status": status, "createdAt": created, "allocatedQuantity": 0, "surplusQuantity": 0})
@@ -268,6 +253,30 @@ class BackendTests(unittest.TestCase):
         payload = backend.json_safe({"x": __import__("decimal").Decimal("2"), "y": __import__("decimal").Decimal("2.5")})
         self.assertEqual(payload, {"x": 2, "y": 2.5})
 
+    def test_transaction_cancellation_logs_safe_per_item_diagnostics(self):
+        error = ClientError({
+            "Error": {"Code": "TransactionCanceledException", "Message": "canceled"},
+            "CancellationReasons": [
+                {"Code": "ValidationError", "Message": 'Bad value "private donor" x-demo-key=secret-value'},
+                {"Code": "None"},
+                {"Code": "ConditionalCheckFailed", "Message": None},
+            ],
+        }, "TransactWriteItems")
+        with self.assertLogs(backend.LOG, level="ERROR") as captured:
+            backend.log_transaction_cancellation(error, "seed_demo")
+        output = "\n".join(captured.output)
+        self.assertIn("item_index=0 code=ValidationError", output)
+        self.assertIn("item_index=2 code=ConditionalCheckFailed", output)
+        self.assertNotIn("private donor", output)
+        self.assertNotIn("secret-value", output)
+        no_structured_reasons = ClientError({"Error": {"Code": "TransactionCanceledException", "Message": "Transaction canceled; cancellation reasons: [ValidationError, None, ConditionalCheckFailed]"}}, "TransactWriteItems")
+        with self.assertLogs(backend.LOG, level="ERROR") as fallback_logs:
+            backend.log_transaction_cancellation(no_structured_reasons, "seed_demo")
+        fallback_output = "\n".join(fallback_logs.output)
+        self.assertIn("item_index=0 code=ValidationError", fallback_output)
+        self.assertIn("item_index=2 code=ConditionalCheckFailed", fallback_output)
+
+
     def test_handler_authentication_malformed_body_and_unknown_action(self):
         base_event = {"requestContext": {"http": {"method": "POST"}}, "headers": {"X-Demo-Key": "secret"}}
         malformed_context = backend.lambda_handler({"requestContext": {"http": []}}, None)
@@ -289,6 +298,84 @@ class BackendTests(unittest.TestCase):
                 created = backend.lambda_handler({**base_event, "body": json.dumps({"action": "add_donation", "donor": "Test", "category": "Blankets", "quantity": 2, "locality": "Chowk"})}, None)
                 self.assertEqual(created["statusCode"], 201)
                 self.assertEqual(json.loads(created["body"])["donation"]["entityType"], "DONATION")
+            internal = ClientError({"Error": {"Code": "ValidationException", "Message": "x-demo-key=private-value"}}, "TransactWriteItems")
+            with patch.object(backend, "get_service", side_effect=internal), self.assertLogs(backend.LOG, level="ERROR") as captured:
+                failed = backend.lambda_handler({**base_event, "body": json.dumps({"action": "dashboard"})}, None)
+            self.assertEqual(failed["statusCode"], 500)
+            self.assertNotIn("private-value", failed["body"])
+            self.assertNotIn("private-value", "\n".join(captured.output))
+
+class RealBoto3TransactionTests(unittest.TestCase):
+    """Validate low-level transaction parameters with botocore Stubber, never AWS."""
+    def setUp(self):
+        session = boto3.session.Session(
+            aws_access_key_id="stub-access-key",
+            aws_secret_access_key="stub-secret-key",
+            region_name="us-east-1",
+        )
+        self.client = session.client("dynamodb")
+        self.stubber = Stubber(self.client)
+        self.calls = []
+        self.client.meta.events.register(
+            "before-parameter-build.dynamodb.TransactWriteItems",
+            lambda params, model, **kwargs: self.calls.append(params.copy()),
+        )
+        self.stubber.activate()
+
+    def tearDown(self):
+        self.stubber.deactivate()
+        self.client.close()
+
+    def test_seed_reserve_deliver_and_nested_avs_are_sdk_valid(self):
+        for _ in range(4):
+            self.stubber.add_response(
+                "transact_write_items", {}, expected_params={"TransactItems": ANY}
+            )
+
+        seeded = backend.WarmLinkService(MemoryTable(), self.client, "WarmLink")
+        self.assertEqual(seeded.seed_demo()["inserted"], 21)
+
+        donation = {"id": "DONATION#one", "entityType": "DONATION", "donor": "Demo donor", "category": "Blankets", "quantity": 30, "locality": "Chowk", "status": "AVAILABLE", "allocatedQuantity": 0, "surplusQuantity": 0}
+        request = {"id": "REQUEST#one", "entityType": "REQUEST", "ngo": "Demo NGO", "category": "Blankets", "quantity": 25, "locality": "Chowk", "urgency": "HIGH", "status": "OPEN"}
+        reserve_table = MemoryTable()
+        reserve_table.put_item(Item=donation)
+        reserve_table.put_item(Item=request)
+        reserve_service = backend.WarmLinkService(reserve_table, self.client, "WarmLink")
+        delivery = reserve_service.reserve(donation["id"], request["id"])
+
+        deliver_table = MemoryTable()
+        donation.update({"status": "RESERVED", "allocatedQuantity": 25, "surplusQuantity": 5})
+        request.update({"status": "RESERVED", "allocatedQuantity": 25})
+        delivery_record = {**delivery, "entityType": "DELIVERY"}
+        for record in (donation, request, delivery_record):
+            deliver_table.put_item(Item=record)
+        deliver_service = backend.WarmLinkService(deliver_table, self.client, "WarmLink")
+        deliver_service.deliver(delivery["id"])
+
+        nested = {"id": "DONATION#nested", "metadata": {"labels": ["winter", {"region": "Lucknow"}], "active": True}}
+        nested_av = backend.item_av(nested)
+        self.assertEqual(nested_av, {key: TypeSerializer().serialize(value) for key, value in nested.items()})
+        self.client.transact_write_items(TransactItems=[{"Put": {"TableName": "WarmLink", "Item": nested_av}}])
+        self.stubber.assert_no_pending_responses()
+
+        seed_tx, reserve_tx, deliver_tx, nested_tx = [call["TransactItems"] for call in self.calls]
+        self.assertEqual(len(seed_tx), 21)
+        self.assertEqual({next(iter(op)) for op in seed_tx}, {"Put"})
+        seed_ids = []
+        for action in seed_tx:
+            item = action["Put"]["Item"]
+            self.assertEqual(set(item["id"]), {"S"})
+            self.assertEqual(set(item["entityType"]), {"S"})
+            seed_ids.append(item["id"]["S"])
+        self.assertEqual(len(set(seed_ids)), 21)
+        self.assertEqual([next(iter(op)) for op in reserve_tx], ["Update", "Update", "Put"])
+        self.assertEqual(reserve_tx[0]["Update"]["Key"]["id"], {"S": donation["id"]})
+        self.assertEqual(reserve_tx[0]["Update"]["ExpressionAttributeValues"][":expected"], {"N": "30"})
+        self.assertEqual([next(iter(op)) for op in deliver_tx], ["Update", "Update", "Update"])
+        self.assertEqual(deliver_tx[2]["Update"]["Key"]["id"], {"S": delivery["id"]})
+        self.assertEqual(nested_tx[0]["Put"]["Item"]["metadata"]["M"]["labels"]["L"][1]["M"]["region"], {"S": "Lucknow"})
+
+
 
 
 if __name__ == "__main__":
