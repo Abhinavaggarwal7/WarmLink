@@ -2,9 +2,9 @@
 
 **Share warmth. Match needs. Deliver hope.**
 
-WarmLink is a responsive community coordination dashboard for winter essentials, built for a Lucknow, India demonstration. It connects individual donations with NGO needs and tracks each reserved handoff through delivery.
+WarmLink is a responsive winter essentials coordination dashboard for a Lucknow, India demo. The frontend currently uses localStorage; Phase 2 adds a separately testable Python Lambda backend for later manual integration. No cloud resources are created or deployed by this repository.
 
-## Run locally
+## Run the frontend
 
 ```bash
 cd frontend
@@ -12,37 +12,47 @@ npm install
 npm run dev
 ```
 
-Vite prints the local development URL. To create and serve a production build:
+Build and preview:
 
 ```bash
 npm run build
 npm run preview
 ```
 
-## Project structure
+## Run backend tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The tests use an in-memory DynamoDB mock and do not make AWS calls. `boto3` is provided by the Python 3.12 Lambda runtime; the local test file stubs the SDK imports.
+
+## Structure
 
 ```text
 WarmLink/
-├── frontend/              # React + Vite application
-│   ├── src/
-│   │   ├── App.jsx         # Navigation, views, forms and reusable UI
-│   │   ├── style.css       # Responsive visual system
-│   │   └── services/
-│   │       └── api.js      # All data access and rule-based matching
-│   ├── index.html
-│   └── vite.config.js
-├── backend/                # Reserved for the later AWS integration phase
-├── tests/                  # Reserved for future automated tests
+├── frontend/                 # React + Vite user interface, still localStorage-backed
+│   └── src/services/api.js   # Frontend data boundary and fictional seed records
+├── backend/
+│   ├── lambda_function.py   # Self-contained Python 3.12 Lambda handler
+│   ├── API.md               # Contract, schema, IAM, and manual setup guidance
+│   └── test_events/         # Console event templates with placeholder demo keys
+├── tests/test_backend.py    # unittest suite with an in-memory DynamoDB mock
+├── .env.example             # Safe configuration placeholders
 ├── .gitignore
 └── README.md
 ```
 
-## Phase 1 data
+## Phase 1 demo data
 
-All records are fictional, clearly marked demo data for Lucknow. The frontend service seeds 10 donations, 8 NGO requests, and 2 completed deliveries in browser localStorage. New donations, requests, reservations, delivery updates, activity and dashboard totals are persisted locally. Use **Reset demo data** in the sidebar to restore the initial dataset.
+The frontend uses fictional Lucknow donations, requests and deliveries stored in browser localStorage. Its reset control restores demo data in the browser only. The reserved Anonymous donor jackets now have a corresponding reserved request and active delivery record.
 
-Smart matches are explainable and rule based: only available donations and open requests qualify; categories must match and donations must cover the request quantity. High urgency and same locality rank first, followed by the smallest surplus; oldest request breaks a final tie. Each donation and request can be reserved once. Surplus quantity is shown separately and remains attached to the reserved donation in this MVP.
+## Phase 2 backend
 
-## AWS integration later
+The Lambda supports `dashboard`, `get_donations`, `add_donation`, `get_requests`, `add_request`, `matches`, `reserve`, `get_deliveries`, `deliver`, and `seed_demo`. It uses the existing `WarmLink` DynamoDB table and requires `TABLE_NAME` and `DEMO_KEY`. Reservation and delivery completion use conditional DynamoDB transactions. See [backend/API.md](backend/API.md) for exact request/response formats and AWS console setup.
 
-No AWS resources were created and no deployment was performed. `frontend/src/services/api.js` is the sole data boundary for the components. Replace its localStorage implementation with calls to the existing `WarmLinkBackend` Lambda through an API endpoint in the later phase. That integration will need endpoint configuration, request/response mapping, backend validation and error handling; this project contains no credentials and does not yet call AWS.
+The frontend has not been connected to Lambda. Phase 3 will replace the localStorage calls in `frontend/src/services/api.js` with authenticated API calls and normalize ISO timestamps/statuses as needed. This repo contains no AWS credentials, and no real AWS requests have been made.
+
+## AI tool disclosure
+
+OpenAI Codex was used to assist with implementation, code review, and documentation. Project contributors should review and validate the work before deployment.

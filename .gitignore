@@ -1,7 +1,28 @@
+# Node
 node_modules/
 dist/
+
+# Environment secrets
 .env
 .env.*
 !.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+ENV/
+env/
+
+# macOS
 .DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100/
+.Trashes/
+
+# Logs and editor swaps
 *.log
+*.swp
