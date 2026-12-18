@@ -1,4 +1,4 @@
-"""WarmLink Lambda Function URL backend (Python 3.12, boto3 only)."""
+"""WarmLink Lambda backend for local demo and API Gateway Cognito modes."""
 from __future__ import annotations
 
 import base64
@@ -725,7 +725,7 @@ class WarmLinkService:
             ExpressionAttributeNames={"#id": "id"},
         )
 
-    def add_donation(self, data: dict[str, Any]) -> dict[str, Any]:
+    def add_donation(self, data: dict[str, Any], owner_sub: str | None = None) -> dict[str, Any]:
         donor = required_text(data, "donor", 80)
         category = category_field(data)
         quantity = quantity_field(data)
@@ -737,10 +737,12 @@ class WarmLinkService:
             "version": 0, "allocatedQuantity": 0, "surplusQuantity": quantity,
             "locality": locality, "status": "AVAILABLE", "createdAt": utc_now(),
         }
+        if owner_sub:
+            item["ownerSub"] = owner_sub
         self.create(item)
         return item
 
-    def add_request(self, data: dict[str, Any]) -> dict[str, Any]:
+    def add_request(self, data: dict[str, Any], owner_sub: str | None = None) -> dict[str, Any]:
         ngo = required_text(data, "ngo", 100)
         category = category_field(data)
         quantity = quantity_field(data)
@@ -755,6 +757,8 @@ class WarmLinkService:
             "version": 0, "allocatedQuantity": 0, "locality": locality,
             "urgency": urgency, "status": "OPEN", "createdAt": utc_now(),
         }
+        if owner_sub:
+            item["ownerSub"] = owner_sub
         self.create(item)
         return item
 
@@ -936,6 +940,10 @@ class WarmLinkService:
                 "surplusQuantity": 0, "pickupLocality": donation["locality"],
                 "destinationLocality": request["locality"], "reservedAt": now, "status": "RESERVED",
             }
+            if isinstance(donation.get("ownerSub"), str):
+                delivery["donorSub"] = donation["ownerSub"]
+            if isinstance(request.get("ownerSub"), str):
+                delivery["ngoSub"] = request["ownerSub"]
             deliveries.append(delivery)
             transaction.append({"Update": self._donation_reservation_update(donation, available, reserved, status)})
 
@@ -1368,8 +1376,192 @@ def get_service() -> WarmLinkService:
     return _service_for(table_name, os.environ.get("AWS_REGION"))
 
 
+ROLE_ACTIONS = {
+    "DONOR": {"snapshot", "dashboard", "get_donations", "add_donation", "parse_donation", "get_deliveries"},
+    "NGO": {"snapshot", "dashboard", "get_requests", "add_request", "parse_request", "get_deliveries"},
+    "COORDINATOR": {
+        "snapshot", "dashboard", "get_donations", "add_donation", "parse_donation",
+        "get_requests", "add_request", "parse_request", "matches", "reserve", "get_deliveries", "deliver",
+    },
+}
+SUPPORTED_ACTIONS = set().union(*ROLE_ACTIONS.values(), {"seed_demo"})
+
+
+_AUTH_DIAGNOSTIC_CLAIMS = ("sub", "iss", "client_id", "token_use", "exp", "cognito:groups")
+
+
+def _auth_claim_types(claims: Any) -> dict[str, str]:
+    if not isinstance(claims, dict):
+        return {name: "unavailable" for name in _AUTH_DIAGNOSTIC_CLAIMS}
+    return {
+        name: type(claims[name]).__name__ if name in claims else "missing"
+        for name in _AUTH_DIAGNOSTIC_CLAIMS
+    }
+
+
+def _reject_cognito_auth(reason: str, claims: Any = None) -> None:
+    """Log only fixed rejection reasons and claim types, never claim values."""
+    LOG.warning(
+        "warmlink_auth_rejected %s",
+        json.dumps({"reason": reason, "claim_types": _auth_claim_types(claims)}, separators=(",", ":"), sort_keys=True),
+    )
+    raise APIError(401, "Authentication is required")
+
+
+def _cognito_groups(claim: Any) -> tuple[list[str], str]:
+    """Normalize trusted Cognito groups from native or API Gateway string claims.
+
+    Missing, empty, malformed, and unknown groups grant only the default donor
+    role. Privileged roles still require an exact NGO/COORDINATOR group value.
+    """
+    if claim is None or claim == "":
+        return [], "missing_or_empty"
+    if isinstance(claim, list):
+        if all(isinstance(group, str) for group in claim):
+            return claim, "array"
+        return [], "invalid_array"
+    if not isinstance(claim, str):
+        return [], "invalid_type"
+
+    value = claim.strip()
+    if not value:
+        return [], "missing_or_empty"
+    if value.startswith("[") and value.endswith("]"):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            if all(isinstance(group, str) for group in parsed):
+                return parsed, "json_array_string"
+            return [], "invalid_json_array_string"
+
+        # HTTP API authorizer contexts can stringify array claims in bracketed
+        # form, for example [NGO COORDINATOR]. Split names without logging them.
+        inner = value[1:-1].strip()
+        if not inner:
+            return [], "empty_bracketed_string"
+        names = [name for name in re.split(r"[\s,]+", inner) if name]
+        if names and all(re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in names):
+            return names, "bracketed_string"
+        return [], "invalid_bracketed_string"
+
+    if value in {"NGO", "COORDINATOR"}:
+        return [value], "single_group_string"
+    if "," in value:
+        names = [name.strip() for name in value.split(",")]
+        if names and all(name and re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in names):
+            return names, "delimited_string"
+    return [], "unrecognized_string"
+
+
+def request_principal(event: dict[str, Any]) -> dict[str, str]:
+    """Resolve a local demo principal or validate API Gateway's trusted JWT claims."""
+    auth_mode = os.environ.get("AUTH_MODE", "").strip().lower()
+    if auth_mode not in {"local", "cognito"}:
+        raise APIError(500, "API authentication is not configured")
+    if auth_mode == "local":
+        expected = os.environ.get("DEMO_KEY", "")
+        if not expected or not os.environ.get("TABLE_NAME"):
+            raise APIError(500, "API configuration is incomplete")
+        headers = event.get("headers") or {}
+        if not isinstance(headers, dict):
+            raise APIError(401, "Authentication is required")
+        supplied = next((str(value) for key, value in headers.items() if str(key).lower() == "x-demo-key"), "")
+        if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+            raise APIError(401, "Authentication is required")
+        return {"sub": "local-demo", "role": "COORDINATOR", "mode": "local"}
+
+    if not os.environ.get("TABLE_NAME") or not os.environ.get("COGNITO_ISSUER") or not os.environ.get("COGNITO_APP_CLIENT_ID"):
+        LOG.error("Cognito authentication configuration is incomplete")
+        raise APIError(500, "API authentication is not configured")
+    if event.get("version") != "2.0":
+        _reject_cognito_auth("unexpected_payload_version")
+    try:
+        claims = event["requestContext"]["authorizer"]["jwt"]["claims"]
+    except (KeyError, TypeError):
+        _reject_cognito_auth("authorizer_claims_missing")
+    if not isinstance(claims, dict):
+        _reject_cognito_auth("authorizer_claims_invalid_type", claims)
+    sub = claims.get("sub")
+    token_use = claims.get("token_use")
+    issuer = claims.get("iss")
+    client_id = claims.get("client_id")
+    expires = claims.get("exp")
+    try:
+        if isinstance(expires, bool) or not isinstance(expires, (int, str)):
+            raise ValueError("invalid expiration type")
+        if isinstance(expires, str) and not re.fullmatch(r"\d+", expires.strip()):
+            raise ValueError("invalid expiration format")
+        expires_at = int(expires)
+    except (TypeError, ValueError, OverflowError):
+        _reject_cognito_auth("invalid_expiration", claims)
+    failed_fields = []
+    if not isinstance(sub, str) or not sub.strip() or len(sub) > 255:
+        failed_fields.append("sub")
+    if token_use != "access":
+        failed_fields.append("token_use")
+    if issuer != os.environ["COGNITO_ISSUER"]:
+        failed_fields.append("iss")
+    if client_id != os.environ["COGNITO_APP_CLIENT_ID"]:
+        failed_fields.append("client_id")
+    if expires_at <= int(time.time()):
+        failed_fields.append("exp")
+    if failed_fields:
+        _reject_cognito_auth("claim_validation_failed:" + ",".join(failed_fields), claims)
+
+    groups_claim = claims.get("cognito:groups")
+    groups, groups_format = _cognito_groups(groups_claim)
+    if groups_format not in {"array", "missing_or_empty"}:
+        LOG.info("warmlink_auth_groups_normalized input_type=%s format=%s", type(groups_claim).__name__, groups_format)
+    role = "COORDINATOR" if "COORDINATOR" in groups else "NGO" if "NGO" in groups else "DONOR"
+    return {"sub": sub, "role": role, "mode": "cognito"}
+
+
+def scoped_snapshot(snapshot: dict[str, Any], principal: dict[str, str]) -> dict[str, Any]:
+    """Limit row data by verified owner while keeping aggregate community statistics anonymous."""
+    if principal["role"] == "COORDINATOR":
+        return snapshot
+    sub = principal["sub"]
+    is_donor = principal["role"] == "DONOR"
+    donations = [item for item in snapshot["donations"]["donations"] if item.get("ownerSub") == sub] if is_donor else []
+    requests = [item for item in snapshot["requests"]["requests"] if item.get("ownerSub") == sub] if not is_donor else []
+    deliveries = [
+        item for item in snapshot["deliveries"]["deliveries"]
+        if item.get("donorSub" if is_donor else "ngoSub") == sub
+    ]
+    def public_rows(rows: list[dict[str, Any]], hidden: set[str]) -> list[dict[str, Any]]:
+        return [{key: value for key, value in item.items() if key not in hidden} for item in rows]
+
+    donations = public_rows(donations, {"ownerSub"})
+    requests = public_rows(requests, {"ownerSub"})
+    deliveries = public_rows(deliveries, {"donorSub", "ngoSub"})
+    dashboard = {
+        **snapshot["dashboard"],
+        "recentActivities": [],
+        "urgentRequirements": [],
+    }
+    return {
+        "dashboard": dashboard,
+        "donations": {"donations": donations},
+        "requests": {"requests": requests},
+        "matches": {"matches": []},
+        "deliveries": {"deliveries": deliveries},
+    }
+
+
+def owner_rows(rows: list[dict[str, Any]], principal: dict[str, str], owner_field: str) -> list[dict[str, Any]]:
+    if principal["role"] == "COORDINATOR":
+        return rows
+    private_fields = {"ownerSub", "donorSub", "ngoSub"}
+    return [
+        {key: value for key, value in item.items() if key not in private_fields}
+        for item in rows if item.get(owner_field) == principal["sub"]
+    ]
+
+
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
-    """Lambda handler. Authenticates each POST using X-Demo-Key."""
+    """Handle local demo or API Gateway HTTP API payload v2 events."""
     if not isinstance(event, dict):
         return response(400, {"error": "bad_request", "message": "Event must be a JSON object"})
     request_context = event.get("requestContext")
@@ -1388,46 +1580,45 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         return {"statusCode": 204, "headers": response(200, {}).get("headers", {}), "body": ""}
     if method != "POST":
         return response(405, {"error": "method_not_allowed", "message": "Use POST"})
-    raw_headers = event.get("headers")
-    if raw_headers is None:
-        raw_headers = {}
-    if not isinstance(raw_headers, dict):
+    if event.get("headers") is not None and not isinstance(event.get("headers"), dict):
         return response(400, {"error": "bad_request", "message": "Headers must be an object"})
-    headers = {str(key).lower(): str(value) for key, value in raw_headers.items()}
-    supplied = headers.get("x-demo-key", "")
-    expected = os.environ.get("DEMO_KEY", "")
-    if not expected or not os.environ.get("TABLE_NAME"):
-        LOG.error("Required TABLE_NAME or DEMO_KEY environment variable is not configured")
-        return response(500, {"error": "configuration_error", "message": "API configuration is incomplete"})
-    if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
-        return response(401, {"error": "unauthorized", "message": "A valid X-Demo-Key header is required"})
     try:
+        principal = request_principal(event)
         body = parse_body(event)
         action = body.get("action")
         if not isinstance(action, str):
             raise APIError(400, "action is required")
+        if action not in SUPPORTED_ACTIONS:
+            raise APIError(400, "Unknown action")
+        if action == "seed_demo" and principal["mode"] != "local":
+            raise APIError(403, "This action is not available")
+        if action != "seed_demo" and action not in ROLE_ACTIONS[principal["role"]]:
+            raise APIError(403, "You do not have permission to perform this action")
         if action == "parse_donation":
             result, status = extract_form_fields(body, "donation"), 200
         elif action == "parse_request":
             result, status = extract_form_fields(body, "request"), 200
         elif action == "snapshot":
             service = get_service()
-            result, status = service.get_snapshot(), 200
+            result, status = scoped_snapshot(service.get_snapshot(), principal), 200
         elif action == "dashboard":
             service = get_service()
-            result, status = service.dashboard(), 200
+            result = service.dashboard()
+            if principal["role"] != "COORDINATOR":
+                result = {**result, "recentActivities": [], "urgentRequirements": []}
+            status = 200
         elif action == "get_donations":
             service = get_service()
-            result, status = {"donations": service.scan_entities("DONATION")}, 200
+            result, status = {"donations": owner_rows(service.scan_entities("DONATION"), principal, "ownerSub")}, 200
         elif action == "add_donation":
             service = get_service()
-            result, status = {"donation": service.add_donation(body)}, 201
+            result, status = {"donation": service.add_donation(body, principal["sub"] if principal["mode"] == "cognito" else None)}, 201
         elif action == "get_requests":
             service = get_service()
-            result, status = {"requests": service.scan_entities("REQUEST")}, 200
+            result, status = {"requests": owner_rows(service.scan_entities("REQUEST"), principal, "ownerSub")}, 200
         elif action == "add_request":
             service = get_service()
-            result, status = {"request": service.add_request(body)}, 201
+            result, status = {"request": service.add_request(body, principal["sub"] if principal["mode"] == "cognito" else None)}, 201
         elif action == "matches":
             service = get_service()
             result, status = {"matches": service.matches()}, 200
@@ -1436,7 +1627,8 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             result, status = service.reserve(body), 201
         elif action == "get_deliveries":
             service = get_service()
-            result, status = {"deliveries": service.scan_entities("DELIVERY")}, 200
+            rows = service.scan_entities("DELIVERY")
+            result, status = {"deliveries": owner_rows(rows, principal, "donorSub" if principal["role"] == "DONOR" else "ngoSub")}, 200
         elif action == "deliver":
             service = get_service()
             result, status = {"delivery": service.deliver(body)}, 200
@@ -1447,7 +1639,8 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             raise APIError(400, "Unknown action")
         return response(status, result)
     except APIError as exc:
-        return response(exc.status, {"error": "request_error", "message": exc.message})
+        code = "unauthorized" if exc.status == 401 else "forbidden" if exc.status == 403 else "configuration_error" if exc.status == 500 else "request_error"
+        return response(exc.status, {"error": code, "message": exc.message})
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code", "unknown")
         message = sanitize_validation_message(exc.response.get("Error", {}).get("Message"))

@@ -474,12 +474,12 @@ class BackendTests(unittest.TestCase):
 
     def test_handler_hides_internal_errors_and_keeps_http_contract(self):
         event = {"requestContext": {"http": {"method": "POST"}}, "headers": {"x-demo-key": "placeholder"}, "body": json.dumps({"action": "snapshot"})}
-        with patch.dict("os.environ", {"DEMO_KEY": "placeholder", "TABLE_NAME": "WarmLink"}, clear=False), patch.object(backend, "get_service", return_value=self.service):
+        with patch.dict("os.environ", {"AUTH_MODE": "local", "DEMO_KEY": "placeholder", "TABLE_NAME": "WarmLink"}, clear=False), patch.object(backend, "get_service", return_value=self.service):
             response = backend.lambda_handler(event, None)
         self.assertEqual(response["statusCode"], 200)
         self.assertIn("matches", json.loads(response["body"]))
         failure = ClientError({"Error": {"Code": "ValidationException", "Message": "private item x-demo-key=do-not-log"}}, "Scan")
-        with patch.dict("os.environ", {"DEMO_KEY": "placeholder", "TABLE_NAME": "WarmLink"}, clear=False), patch.object(backend, "get_service", side_effect=failure), self.assertLogs(backend.LOG, level="ERROR") as logs:
+        with patch.dict("os.environ", {"AUTH_MODE": "local", "DEMO_KEY": "placeholder", "TABLE_NAME": "WarmLink"}, clear=False), patch.object(backend, "get_service", side_effect=failure), self.assertLogs(backend.LOG, level="ERROR") as logs:
             response = backend.lambda_handler(event, None)
         self.assertEqual(response["statusCode"], 500)
         self.assertNotIn("do-not-log", response["body"])
@@ -489,7 +489,7 @@ class BackendTests(unittest.TestCase):
         base = {"requestContext": {"http": {"method": "POST"}}, "headers": {"x-demo-key": "placeholder"}}
         self.assertEqual(backend.lambda_handler({"requestContext": {"http": []}}, None)["statusCode"], 400)
         self.assertEqual(backend.lambda_handler({"headers": []}, None)["statusCode"], 400)
-        with patch.dict("os.environ", {"DEMO_KEY": "placeholder", "TABLE_NAME": "WarmLink"}, clear=False), patch.object(backend, "get_service", return_value=self.service):
+        with patch.dict("os.environ", {"AUTH_MODE": "local", "DEMO_KEY": "placeholder", "TABLE_NAME": "WarmLink"}, clear=False), patch.object(backend, "get_service", return_value=self.service):
             self.assertEqual(backend.lambda_handler({**base, "headers": {}, "body": "{}"}, None)["statusCode"], 401)
             self.assertEqual(backend.lambda_handler({**base, "headers": {"x-demo-key": "wrong"}, "body": "{}"}, None)["statusCode"], 401)
             self.assertEqual(backend.lambda_handler({**base, "body": "{"}, None)["statusCode"], 400)
@@ -707,7 +707,7 @@ class BedrockExtractionTests(unittest.TestCase):
             "headers": {"x-demo-key": "placeholder"},
             "body": json.dumps({"action": "parse_donation", "text": "I have 20 blankets in Gomti Nagar"}),
         }
-        with patch.dict("os.environ", {"DEMO_KEY": "placeholder", "TABLE_NAME": "WarmLink", "BEDROCK_ENABLED": "true"}, clear=False), \
+        with patch.dict("os.environ", {"AUTH_MODE": "local", "DEMO_KEY": "placeholder", "TABLE_NAME": "WarmLink", "BEDROCK_ENABLED": "true"}, clear=False), \
                 patch.object(backend, "get_service", side_effect=AssertionError("DynamoDB must not be touched")), \
                 patch.object(backend, "_cached_bedrock_client", return_value=client):
             response = backend.lambda_handler(event, None)

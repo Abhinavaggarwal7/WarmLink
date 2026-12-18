@@ -1,5 +1,5 @@
 import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { NavLink, Route, Routes, useLocation } from 'react-router-dom';
+import { Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowRight,
@@ -15,13 +15,16 @@ import {
   Leaf,
   MapPin,
   Map as MapIcon,
+  LogOut,
   Menu,
   PackageCheck,
   Plus,
   Search,
   Sparkles,
+  ShieldCheck,
   SlidersHorizontal,
   Truck,
+  UserRound,
   X,
 } from 'lucide-react';
 import {
@@ -45,6 +48,17 @@ import {
   parseRequest,
   reserveMatch,
 } from './services/api.js';
+import {
+  clearSession,
+  cognitoConfig,
+  completeAuthorizationCode,
+  expireSession,
+  hostedLoginUrl,
+  logoutUrl,
+  readSession,
+  resolveAuthMode,
+  sessionRole,
+} from './auth/cognito.js';
 
 const NAV_ITEMS = [
   ['/', 'Overview', LayoutDashboard],
@@ -56,6 +70,11 @@ const NAV_ITEMS = [
 ];
 
 const ALL_DATA_KEYS = ['dashboard', 'donations', 'requests', 'matches', 'deliveries'];
+const NAV_BY_ROLE = {
+  DONOR: new Set(['/', '/donations', '/deliveries']),
+  NGO: new Set(['/', '/requests', '/deliveries']),
+  COORDINATOR: new Set(NAV_ITEMS.map(([path]) => path)),
+};
 const LazyReliefMap = lazy(() => import('./map/ReliefMap.jsx'));
 
 class ReliefMapErrorBoundary extends Component {
@@ -88,6 +107,83 @@ function formatToday(options) {
 }
 
 function App() {
+  const mode = resolveAuthMode();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [session, setSession] = useState(() => mode === 'cognito' ? readSession() : null);
+  const [authError, setAuthError] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const authCallbackStarted = useRef(false);
+  let config = null;
+  let configurationMessage = '';
+  try {
+    if (mode === 'cognito') config = cognitoConfig();
+  } catch (error) {
+    configurationMessage = error.message;
+  }
+
+  useEffect(() => {
+    if (mode !== 'cognito') return undefined;
+    const expired = () => { setSession(null); setAuthError('Your session has expired. Sign in again to continue.'); };
+    globalThis.addEventListener('warmlink:auth-expired', expired);
+    const timer = session?.expiresAt ? window.setTimeout(() => expireSession(), Math.max(0, session.expiresAt - Date.now())) : null;
+    return () => {
+      globalThis.removeEventListener('warmlink:auth-expired', expired);
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [mode, session?.expiresAt]);
+
+  useEffect(() => {
+    if (mode !== 'cognito' || location.pathname !== '/auth/callback' || !config || authCallbackStarted.current) return;
+    authCallbackStarted.current = true;
+    setAuthBusy(true);
+    const callbackUrl = window.location.href;
+    window.history.replaceState(window.history.state, '', location.pathname);
+    completeAuthorizationCode(callbackUrl, config).then(({ session: nextSession, returnTo }) => {
+      setSession(nextSession);
+      setAuthError('');
+      navigate(returnTo, { replace: true });
+    }).catch((error) => {
+      setAuthError(error.message || 'Sign-in could not be completed.');
+    }).finally(() => setAuthBusy(false));
+    return undefined;
+  }, [mode, location.pathname, config?.clientId, navigate]);
+
+  if (mode === 'misconfigured') return <AuthMessage title="WarmLink sign-in is unavailable" message="Production authentication is not configured. Contact the WarmLink administrator." />;
+  if (mode === 'cognito' && !config) return <AuthMessage title="WarmLink sign-in is unavailable" message={configurationMessage || 'Cognito settings are incomplete. Contact the WarmLink administrator.'} />;
+  if (mode === 'cognito' && location.pathname === '/auth/callback') return <AuthMessage title={authError ? 'Sign-in could not be completed' : 'Completing secure sign-in'} message={authError || (authBusy ? 'Verifying your WarmLink session…' : 'Please wait…')} action={authError ? <button className="btn btn-primary" onClick={() => navigate('/', { replace: true })}>Return to WarmLink</button> : null} />;
+  if (mode === 'cognito' && !session) return <LandingPage config={config} error={authError} onStart={async (intent) => {
+    setAuthError('');
+    try {
+      const returnTo = location.pathname.startsWith('/auth/') ? '/' : `${location.pathname}${location.search}`;
+      window.location.assign(await hostedLoginUrl(intent, config, { returnTo }));
+    }
+    catch { setAuthError('Sign-in could not be started. Please try again or contact the administrator.'); }
+  }} />;
+  if (mode === 'local') return <Workspace role="COORDINATOR" authMode="local" session={null} onLogout={null} />;
+  return <Workspace role={sessionRole(session)} authMode="cognito" session={session} onLogout={() => {
+    clearSession();
+    setSession(null);
+    window.location.assign(logoutUrl(config));
+  }} />;
+}
+
+function AuthMessage({ title, message, action }) {
+  return <main className="auth-shell"><section className="auth-card"><span className="brand-mark"><Leaf size={21} /></span><p className="auth-eyebrow">WARMLINK · LUCKNOW</p><h1>{title}</h1><p>{message}</p>{action}</section></main>;
+}
+
+function LandingPage({ config, error, onStart }) {
+  return <main className="auth-shell">
+    <nav className="landing-nav"><span className="brand-mark"><Leaf size={21} /></span><span><b>WarmLink</b><small>COMMUNITY NETWORK</small></span><button className="btn btn-outline" onClick={() => onStart('login')}>Sign in</button></nav>
+    <section className="landing-hero"><div><p className="auth-eyebrow">WINTER RELIEF · LUCKNOW</p><h1>Warmth travels farther when a community moves together.</h1><p>WarmLink connects people sharing winter essentials with local organizations supporting neighbors through the cold.</p><div className="landing-actions"><button className="btn btn-primary" onClick={() => onStart('signup')}>Create donor account <ArrowRight size={16} /></button><button className="text-button" onClick={() => onStart('login')}>Already have an account? Sign in</button></div>{error && <p className="auth-error" role="alert">{error}</p>}</div><div className="landing-illustration" aria-label="WarmLink community winter relief"><span className="landing-sun"><Leaf size={28} /></span><b>Share warmth.<br />Meet a need.</b><span>Lucknow · Uttar Pradesh</span></div></section>
+    <section className="landing-features" aria-label="WarmLink features">
+      {[[HeartHandshake, 'Donate winter essentials', 'Offer blankets, jackets, sweaters, gloves and socks to people nearby.'], [ClipboardList, 'Request community assistance', 'NGOs can share clear, local needs and track fulfillment.'], [GitCompareArrows, 'Smart multi-donor matching', 'A deterministic allocation plan connects available units with open needs.'], [MapIcon, 'Geographic relief coordination', 'Coordinators see anonymized locality-level supply, demand and deliveries.'], [Sparkles, 'Multilingual AI assistance', 'Optional English, Hindi and Hinglish extraction helps prepare forms for review.']].map(([Icon, title, description]) => <article key={title}><span><Icon size={19} /></span><h2>{title}</h2><p>{description}</p></article>)}
+    </section>
+    <footer className="landing-footer"><span>NGO and coordinator access is assigned by a WarmLink administrator.</span><button className="text-button" onClick={() => onStart('forgotPassword')}>Forgot password?</button></footer>
+  </main>;
+}
+
+function Workspace({ role, authMode, session, onLogout }) {
   const [data, setData] = useState(null);
   const [initialLoading, setInitialLoading] = useState(true);
   const [initialError, setInitialError] = useState('');
@@ -243,6 +339,7 @@ function App() {
 
   const stats = data?.dashboard?.stats ?? {};
   const matches = data?.matches?.matches ?? [];
+  const visibleNav = NAV_ITEMS.filter(([path]) => NAV_BY_ROLE[role].has(path));
 
   if (initialLoading) return <LoadingScreen />;
   if (initialError || !data) {
@@ -262,7 +359,7 @@ function App() {
         <div className="workspace"><span className="workspace-dot" />Winter response <ChevronDown size={14} /></div>
         <p className="nav-label">WORKSPACE</p>
         <nav>
-          {NAV_ITEMS.map(([path, name, Icon]) => (
+          {visibleNav.map(([path, name, Icon]) => (
             <NavLink end={path === '/'} to={path} key={path} className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`}>
               <Icon size={18} />
               <span>{name}</span>
@@ -276,8 +373,8 @@ function App() {
             <div><b>Winter, together.</b><p>Every warm hand makes a difference.</p></div>
           </div>
           <div className="profile">
-            <div className="avatar">WL</div>
-            <div><b>Community coordinator</b><small>WarmLink workspace</small></div>
+            <div className="avatar">{role.slice(0, 2)}</div>
+            <div><b>{role === 'COORDINATOR' ? 'Community coordinator' : role === 'NGO' ? 'NGO workspace' : 'Donor workspace'}</b><small>{session?.email || (authMode === 'local' ? 'Local demo mode' : 'WarmLink account')}</small></div>
             <span className="online-dot" />
           </div>
         </div>
@@ -287,11 +384,11 @@ function App() {
       <main className="main">
         <header className="topbar">
           <button className="icon-btn mobile-menu" onClick={() => setMobile(true)} aria-label="Open menu"><Menu /></button>
-          <div className="crumb">Lucknow <span>/</span> <b>{NAV_ITEMS.find((item) => item[0] === location.pathname)?.[1] || 'Overview'}</b></div>
+          <div className="crumb">Lucknow <span>/</span> <b>{visibleNav.find((item) => item[0] === location.pathname)?.[1] || 'Overview'}</b></div>
           <div className="top-right">
             {connected && <span className="connected-tag"><span /> AWS CONNECTED</span>}
             <span className="today"><CalendarDays size={15} />{formatToday({ weekday: 'short', day: 'numeric', month: 'short' })}</span>
-            <div className="avatar top-avatar">WL</div>
+            {authMode === 'cognito' ? <details className="profile-menu"><summary aria-label="Open profile menu"><UserRound size={16} /><span>{session?.name || role}</span><ChevronDown size={13} /></summary><div className="profile-menu-card"><b>{session?.name || 'WarmLink account'}</b><small>{session?.email}</small><small className="role-label">{role}</small><button onClick={onLogout}><LogOut size={14} />Sign out</button></div></details> : <span className="demo-tag"><span /> LOCAL DEMO</span>}
           </div>
         </header>
 
@@ -305,21 +402,22 @@ function App() {
             </div>
           )}
           <Routes>
-            <Route path="/" element={<Overview dashboard={data.dashboard} requests={data.requests?.requests ?? []} open={setModal} />} />
-            <Route path="/donations" element={<Donations donations={data.donations?.donations ?? []} open={setModal} />} />
-            <Route path="/requests" element={<Requests requests={data.requests?.requests ?? []} open={setModal} />} />
-            <Route path="/matches" element={<Matches matches={matches} open={setModal} mutating={mutation === 'reserve'} action={reserve} />} />
-            <Route path="/map" element={<ReliefMapErrorBoundary><Suspense fallback={<ReliefMapLoading />}><LazyReliefMap donations={data.donations?.donations ?? []} requests={data.requests?.requests ?? []} matches={matches} deliveries={data.deliveries?.deliveries ?? []} /></Suspense></ReliefMapErrorBoundary>} />
-            <Route path="/deliveries" element={<Deliveries deliveries={data.deliveries?.deliveries ?? []} open={setModal} mutating={mutation === 'deliver'} action={deliver} />} />
+            <Route path="/" element={<Overview role={role} dashboard={data.dashboard} donations={data.donations?.donations ?? []} requests={data.requests?.requests ?? []} open={setModal} />} />
+            {NAV_BY_ROLE[role].has('/donations') && <Route path="/donations" element={<Donations donations={data.donations?.donations ?? []} open={setModal} />} />}
+            {NAV_BY_ROLE[role].has('/requests') && <Route path="/requests" element={<Requests requests={data.requests?.requests ?? []} open={setModal} />} />}
+            {role === 'COORDINATOR' && <Route path="/matches" element={<Matches matches={matches} open={setModal} mutating={mutation === 'reserve'} action={reserve} />} />}
+            {role === 'COORDINATOR' && <Route path="/map" element={<ReliefMapErrorBoundary><Suspense fallback={<ReliefMapLoading />}><LazyReliefMap donations={data.donations?.donations ?? []} requests={data.requests?.requests ?? []} matches={matches} deliveries={data.deliveries?.deliveries ?? []} /></Suspense></ReliefMapErrorBoundary>} />}
+            <Route path="/deliveries" element={<Deliveries deliveries={data.deliveries?.deliveries ?? []} open={setModal} mutating={mutation === 'deliver'} action={deliver} canManage={role === 'COORDINATOR'} />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
           <footer>
             WarmLink <span>•</span> Built for community winter response
-            <span className="footer-right">Fictional sample data · Lucknow, India</span>
+            <span className="footer-right">{authMode === 'local' ? 'Fictional sample data · Lucknow, India' : 'Lucknow, India'}</span>
           </footer>
         </div>
       </main>
 
-      {modal && <Modal modal={modal} close={() => setModal(null)} submit={submitForm} extract={(type, text) => (type === 'donation' ? parseDonation(text, markConnected) : parseRequest(text, markConnected))} />}
+      {modal && (role === 'COORDINATOR' || (role === 'DONOR' && modal.type === 'donation') || (role === 'NGO' && modal.type === 'request') || ['delivery', 'confirm'].includes(modal.type)) && <Modal modal={modal} close={() => setModal(null)} submit={submitForm} extract={(type, text) => (type === 'donation' ? parseDonation(text, markConnected) : parseRequest(text, markConnected))} />}
       {toast && (
         <div className={`toast ${toast.type}`} role={toast.type === 'error' ? 'alert' : 'status'}>
           <span>{toast.type === 'error' ? <AlertCircle size={17} /> : <Check size={17} />}</span>
@@ -367,7 +465,7 @@ function Heading({ eyebrow, title, sub, action }) {
   );
 }
 
-function Overview({ dashboard, requests, open }) {
+function Overview({ role, dashboard, donations, requests, open }) {
   const hour = new Date().getHours();
   const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
   const stats = dashboard.stats;
@@ -379,6 +477,17 @@ function Overview({ dashboard, requests, open }) {
   const urgent = dashboard.urgentRequirements;
   const activities = dashboard.recentActivities;
   const openRequestCount = requests.filter((request) => request.remainingQuantity > 0).length;
+  const createLabel = role === 'NGO' ? 'New request' : 'Add donation';
+  const donorBalances = donations.reduce((totals, donation) => ({
+    available: totals.available + (donation.availableQuantity ?? donation.quantity ?? 0),
+    reserved: totals.reserved + (donation.reservedQuantity ?? 0),
+    delivered: totals.delivered + (donation.deliveredQuantity ?? 0),
+  }), { available: 0, reserved: 0, delivered: 0 });
+  const ngoBalances = requests.reduce((totals, request) => ({
+    remaining: totals.remaining + (request.remainingQuantity ?? request.quantity ?? 0),
+    reserved: totals.reserved + (request.reservedQuantity ?? 0),
+    delivered: totals.delivered + (request.fulfilledQuantity ?? 0),
+  }), { remaining: 0, reserved: 0, delivered: 0 });
 
   return (
     <>
@@ -386,16 +495,26 @@ function Overview({ dashboard, requests, open }) {
         eyebrow={`${formatToday({ weekday: 'long', day: 'numeric', month: 'long' }).toUpperCase()} · LUCKNOW`}
         title={`${greeting}, community.`}
         sub="Here’s how warmth is moving through Lucknow today."
-        action={<button className="btn btn-primary" onClick={() => open({ type: 'donation' })}><Plus size={17} /> Add donation</button>}
+        action={<button className="btn btn-primary" onClick={() => open({ type: role === 'NGO' ? 'request' : 'donation' })}><Plus size={17} /> {createLabel}</button>}
       />
-      <section className="stat-grid">
+      {role === 'COORDINATOR' ? <section className="stat-grid">
         <Stat label="Available to give" value={stats.availableDonationUnits} unit="units" hint="Across 6 localities" icon={HeartHandshake} tone="green" />
         <Stat label="Still needed" value={stats.outstandingRequestedUnits} unit="units" hint={`${openRequestCount} open NGO ${openRequestCount === 1 ? 'request' : 'requests'}`} icon={ClipboardList} tone="orange" />
         <Stat label="Reserved for delivery" value={stats.reservedUnits} unit="units" hint="On the way to a shelter" icon={Truck} tone="blue" />
         <Stat label="Delivered" value={stats.deliveredUnits} unit="units" hint="Warmth, hand to hand" icon={PackageCheck} tone="gold" />
         <Stat label="Fully fulfilled" value={stats.fullyFulfilledRequests} unit={stats.fullyFulfilledRequests === 1 ? 'request' : 'requests'} hint="All requested units delivered" icon={Check} tone="green" />
         <Stat label="Partially fulfilled" value={stats.partiallyFulfilledRequests} unit={stats.partiallyFulfilledRequests === 1 ? 'request' : 'requests'} hint="Some units delivered; more needed" icon={ClipboardList} tone="orange" />
-      </section>
+      </section> : role === 'DONOR' ? <section className="stat-grid">
+        <Stat label="My available donations" value={donorBalances.available} unit="units" hint={`${donations.length} ${donations.length === 1 ? 'donation' : 'donations'}`} icon={HeartHandshake} tone="green" />
+        <Stat label="Community need" value={stats.outstandingRequestedUnits} unit="units" hint="Anonymized Lucknow total" icon={ClipboardList} tone="orange" />
+        <Stat label="My units reserved" value={donorBalances.reserved} unit="units" hint="Assigned to active deliveries" icon={Truck} tone="blue" />
+        <Stat label="My units delivered" value={donorBalances.delivered} unit="units" hint="Confirmed by a coordinator" icon={PackageCheck} tone="gold" />
+      </section> : <section className="stat-grid">
+        <Stat label="Community supply" value={stats.availableDonationUnits} unit="units" hint="Anonymized Lucknow total" icon={HeartHandshake} tone="green" />
+        <Stat label="My outstanding needs" value={ngoBalances.remaining} unit="units" hint={`${openRequestCount} open ${openRequestCount === 1 ? 'request' : 'requests'}`} icon={ClipboardList} tone="orange" />
+        <Stat label="My units reserved" value={ngoBalances.reserved} unit="units" hint="Allocated for delivery" icon={Truck} tone="blue" />
+        <Stat label="My units received" value={ngoBalances.delivered} unit="units" hint="Confirmed by a coordinator" icon={PackageCheck} tone="gold" />
+      </section>}
 
       <div className="overview-grid">
         <section className="panel chart-panel">
@@ -415,7 +534,7 @@ function Overview({ dashboard, requests, open }) {
           </div>
         </section>
 
-        <section className="panel urgent-panel">
+        {role === 'COORDINATOR' ? <section className="panel urgent-panel">
           <div className="panel-heading"><div><h2>Needs attention</h2><p>High urgency, still looking for warmth</p></div><span className="urgent-total">{urgent.length} open</span></div>
           {urgent.length ? urgent.slice(0, 3).map((request) => (
             <div className="urgent-row" key={request.id}>
@@ -425,11 +544,11 @@ function Overview({ dashboard, requests, open }) {
             </div>
           )) : <Empty icon={Check} title="No urgent needs" sub="All high priority needs are covered." />}
           <NavLink className="text-link" to="/requests">View all NGO requests <ArrowRight size={15} /></NavLink>
-        </section>
+        </section> : <section className="panel urgent-panel community-summary"><span className="callout-icon"><ShieldCheck size={20} /></span><div><b>Community statistics</b><p>These totals are shared across Lucknow. Names and activity details are only available to coordinators.</p></div></section>}
       </div>
 
       <div className="overview-grid lower-grid">
-        <section className="panel activity-panel">
+        {role === 'COORDINATOR' ? <section className="panel activity-panel">
           <div className="panel-heading"><div><h2>Recent activity</h2><p>Small acts making a warmer city</p></div><span className="feed-indicator">LIVE FEED</span></div>
           {activities.length ? (
             <div className="activity-list">
@@ -441,12 +560,12 @@ function Overview({ dashboard, requests, open }) {
               ))}
             </div>
           ) : <Empty icon={Clock3} title="No recent activity" sub="New community activity will appear here." />}
-        </section>
+        </section> : <section className="panel activity-panel community-summary"><span className="callout-icon"><MapPin size={20} /></span><div><b>Local winter relief</b><p>Donations, requests and deliveries help WarmLink understand where support is moving.</p></div></section>}
         <section className="panel quick-panel">
           <div className="panel-heading"><div><h2>Make a difference</h2><p>Connect what you can give with what’s needed</p></div></div>
           <div className="quick-cards">
-            <button onClick={() => open({ type: 'donation' })}><span className="quick-icon q-green"><HeartHandshake size={19} /></span><b>Give essentials</b><small>Share a donation</small><ArrowUpRight size={16} className="quick-arrow" /></button>
-            <button onClick={() => open({ type: 'request' })}><span className="quick-icon q-orange"><ClipboardList size={19} /></span><b>Request support</b><small>For an NGO or shelter</small><ArrowUpRight size={16} className="quick-arrow" /></button>
+            {(role === 'DONOR' || role === 'COORDINATOR') && <button onClick={() => open({ type: 'donation' })}><span className="quick-icon q-green"><HeartHandshake size={19} /></span><b>Give essentials</b><small>Share a donation</small><ArrowUpRight size={16} className="quick-arrow" /></button>}
+            {(role === 'NGO' || role === 'COORDINATOR') && <button onClick={() => open({ type: 'request' })}><span className="quick-icon q-orange"><ClipboardList size={19} /></span><b>Request support</b><small>For an NGO or shelter</small><ArrowUpRight size={16} className="quick-arrow" /></button>}
           </div>
         </section>
       </div>
@@ -585,7 +704,7 @@ function Matches({ matches, action, open, mutating }) {
   );
 }
 
-function Deliveries({ deliveries, action, open, mutating }) {
+function Deliveries({ deliveries, action, open, mutating, canManage }) {
   const inTransit = deliveries.filter((delivery) => delivery.status === 'RESERVED').length;
   const completed = deliveries.filter((delivery) => delivery.status === 'DELIVERED').length;
   return (
@@ -594,8 +713,8 @@ function Deliveries({ deliveries, action, open, mutating }) {
       <section className="panel table-panel">
         <div className="table-heading"><div><h2>Deliveries</h2><p>{inTransit} in transit · {completed} completed</p></div><div className="delivery-legend"><span><i className="legend-dot transit" />In transit</span><span><i className="legend-dot done" />Delivered</span></div></div>
         <div className="table-scroll">
-          <table><thead><tr><th>DONOR → NGO</th><th>ALLOCATED</th><th>DELIVERED</th><th>REMAINING</th><th>PROGRESS</th><th>ROUTE</th><th>RESERVED</th><th>STATUS</th><th>ACTION</th></tr></thead>
-            <tbody>{deliveries.map((delivery) => <tr key={delivery.id}><td><div className="route-people"><b>{delivery.donor}</b><ArrowRight size={13} /><b>{delivery.ngo}</b></div></td><td><b>{delivery.allocatedQuantity ?? delivery.quantity}</b> {delivery.category.toLowerCase()}</td><td>{delivery.deliveredQuantity ?? (delivery.status === 'DELIVERED' ? delivery.quantity : 0)}</td><td><b>{delivery.remainingDeliveryQuantity ?? (delivery.status === 'DELIVERED' ? 0 : delivery.quantity)}</b></td><td><Progress value={(delivery.deliveredQuantity ?? (delivery.status === 'DELIVERED' ? delivery.quantity : 0)) * 100 / (delivery.allocatedQuantity ?? delivery.quantity)} label={`Delivery progress for ${delivery.donor} to ${delivery.ngo}`} /></td><td><span className="place">{delivery.pickupLocality}</span><span className="route-line">→ {delivery.destinationLocality}</span></td><td>{formatDate(delivery.reservedAt)}</td><td><Status value={delivery.status} label={delivery.status === 'RESERVED' ? 'IN TRANSIT' : delivery.status} /></td><td>{delivery.status === 'RESERVED' ? <button className="btn btn-outline btn-sm" disabled={mutating} onClick={() => {
+          <table><thead><tr><th>DONOR → NGO</th><th>ALLOCATED</th><th>DELIVERED</th><th>REMAINING</th><th>PROGRESS</th><th>ROUTE</th><th>RESERVED</th><th>STATUS</th>{canManage && <th>ACTION</th>}</tr></thead>
+            <tbody>{deliveries.map((delivery) => <tr key={delivery.id}><td><div className="route-people"><b>{delivery.donor}</b><ArrowRight size={13} /><b>{delivery.ngo}</b></div></td><td><b>{delivery.allocatedQuantity ?? delivery.quantity}</b> {delivery.category.toLowerCase()}</td><td>{delivery.deliveredQuantity ?? (delivery.status === 'DELIVERED' ? delivery.quantity : 0)}</td><td><b>{delivery.remainingDeliveryQuantity ?? (delivery.status === 'DELIVERED' ? 0 : delivery.quantity)}</b></td><td><Progress value={(delivery.deliveredQuantity ?? (delivery.status === 'DELIVERED' ? delivery.quantity : 0)) * 100 / (delivery.allocatedQuantity ?? delivery.quantity)} label={`Delivery progress for ${delivery.donor} to ${delivery.ngo}`} /></td><td><span className="place">{delivery.pickupLocality}</span><span className="route-line">→ {delivery.destinationLocality}</span></td><td>{formatDate(delivery.reservedAt)}</td><td><Status value={delivery.status} label={delivery.status === 'RESERVED' ? 'IN TRANSIT' : delivery.status} /></td>{canManage && <td>{delivery.status === 'RESERVED' ? <button className="btn btn-outline btn-sm" disabled={mutating} onClick={() => {
               const operationId = window.crypto.randomUUID();
               open({
                 type: 'delivery',
@@ -606,7 +725,7 @@ function Deliveries({ deliveries, action, open, mutating }) {
                 confirmLabel: 'Confirm delivery',
                 action: (quantity) => action(delivery.id, quantity, operationId),
               });
-            }}><Check size={14} /> {mutating ? 'Saving…' : 'Confirm units'}</button> : <span className="completed-label"><Check size={14} /> Complete</span>}</td></tr>)}</tbody>
+            }}><Check size={14} /> {mutating ? 'Saving…' : 'Confirm units'}</button> : <span className="completed-label"><Check size={14} /> Complete</span>}</td>}</tr>)}</tbody>
           </table>
           {!deliveries.length && <Empty icon={Truck} title="No deliveries yet" sub="Reserve a smart match to start tracking its journey." />}
         </div>
@@ -634,6 +753,29 @@ function Modal({ modal, close, submit, extract }) {
   const [aiBusy, setAiBusy] = useState(false);
   const [aiError, setAiError] = useState('');
   const [aiNotice, setAiNotice] = useState('');
+  const aiFilledFields = useRef(new Set());
+  const manuallyEditedFields = useRef(new Set());
+
+  function invalidateAiFields() {
+    const clear = {
+      category: () => setCategory(''),
+      quantity: () => setQuantity(''),
+      locality: () => setLocality(''),
+      urgency: () => setUrgency(''),
+    };
+    for (const field of aiFilledFields.current) {
+      if (!manuallyEditedFields.current.has(field)) clear[field]?.();
+    }
+    aiFilledFields.current.clear();
+    setMissingFields([]);
+    setAiNotice('');
+  }
+
+  function markManualEdit(field) {
+    manuallyEditedFields.current.add(field);
+    aiFilledFields.current.delete(field);
+    clearMissing(field);
+  }
 
   async function confirm() {
     if (busy) return;
@@ -655,15 +797,24 @@ function Modal({ modal, close, submit, extract }) {
 
   async function extractDetails() {
     if (aiBusy || !aiText.trim()) return;
+    invalidateAiFields();
     setAiBusy(true);
     setAiError('');
     setAiNotice('');
     try {
       const result = await extract(modal.type, aiText.trim());
-      setCategory(result.category ?? '');
-      setQuantity(result.quantity == null ? '' : String(result.quantity));
-      setLocality(result.locality ?? '');
-      setUrgency(modal.type === 'request' ? result.urgency ?? '' : '');
+      const extracted = {
+        category: result.category ?? '',
+        quantity: result.quantity == null ? '' : String(result.quantity),
+        locality: result.locality ?? '',
+        ...(modal.type === 'request' ? { urgency: result.urgency ?? '' } : {}),
+      };
+      const setters = { category: setCategory, quantity: setQuantity, locality: setLocality, urgency: setUrgency };
+      for (const [field, value] of Object.entries(extracted)) {
+        if (manuallyEditedFields.current.has(field)) continue;
+        setters[field](value);
+        if (value !== '') aiFilledFields.current.add(field);
+      }
       setMissingFields(result.missingFields ?? []);
       setAiNotice(result.clarificationRequired
         ? 'Please clarify one item category per donation or request, then extract again.'
@@ -758,13 +909,16 @@ function Modal({ modal, close, submit, extract }) {
                 {aiExpanded && <div className="ai-assist-content">
                   <p>Describe one item and locality. Avoid names, phone numbers, or address details; only recognized form cues are sent for extraction.</p>
                   <div className="ai-examples" aria-label="Example descriptions">
-                    <button type="button" onClick={() => { setAiText('I want to donate 20 blankets in Gomti Nagar.'); setAiError(''); }}>English donation</button>
-                    <button type="button" onClick={() => { setAiText('Mere paas 15 kambal hain Chowk mein.'); setAiError(''); }}>Hinglish donation</button>
-                    <button type="button" onClick={() => { setAiText('हमें अलीगंज में 30 जैकेट की जरूरत है।'); setAiError(''); }}>Hindi request</button>
-                    <button type="button" onClick={() => { setAiText('Our shelter urgently needs 25 sweaters in Hazratganj.'); setAiError(''); }}>English request</button>
+                    {(modal.type === 'donation' ? [
+                      ['English donation', 'I want to donate 20 blankets in Gomti Nagar.'],
+                      ['Hinglish donation', 'Mere paas 15 kambal hain Chowk mein.'],
+                    ] : [
+                      ['Hindi request', 'हमें अलीगंज में 30 जैकेट की जरूरत है।'],
+                      ['English request', 'Our shelter urgently needs 25 sweaters in Hazratganj.'],
+                    ]).map(([label, example]) => <button type="button" key={label} onClick={() => { invalidateAiFields(); setAiText(example); setAiError(''); }}>{label}</button>)}
                   </div>
                   <label className="ai-text-label" htmlFor="ai-description">Short description</label>
-                  <textarea id="ai-description" value={aiText} maxLength={500} rows={3} placeholder="Describe the item, quantity and locality…" onChange={(event) => { setAiText(event.target.value); setAiError(''); }} />
+                  <textarea id="ai-description" value={aiText} maxLength={500} rows={3} placeholder="Describe the item, quantity and locality…" onChange={(event) => { invalidateAiFields(); setAiText(event.target.value); setAiError(''); }} />
                   <div className="ai-action-row"><small>{aiText.length}/500 characters · No automatic submission</small><button type="button" className="btn btn-primary btn-sm" onClick={extractDetails} disabled={aiBusy || !aiText.trim()}><Sparkles size={14} />{aiBusy ? 'Extracting…' : 'Extract details'}</button></div>
                   {aiBusy && <p className="ai-loading" role="status" aria-live="polite"><span />Reading the description…</p>}
                   {aiError && <p className="ai-error" role="alert"><AlertCircle size={14} />{aiError}</p>}
@@ -772,9 +926,9 @@ function Modal({ modal, close, submit, extract }) {
                 </div>}
               </section>
               <label className="field-label">{modal.type === 'donation' ? 'Donor display name' : 'NGO / shelter name'}<input name="name" value={name} onChange={(event) => setName(event.target.value)} required maxLength={modal.type === 'donation' ? 80 : 100} placeholder={modal.type === 'donation' ? 'e.g. Asha Verma' : 'e.g. Sahara Community Shelter'} /></label>
-              <div className="form-row"><label className={`field-label ${missingFields.includes('category') ? 'ai-missing' : ''}`}>Item category<select name="category" value={category} onChange={(event) => { setCategory(event.target.value); clearMissing('category'); }} required><option value="">Select a category</option>{categories.map((item) => <option key={item}>{item}</option>)}</select></label><label className={`field-label ${missingFields.includes('quantity') ? 'ai-missing' : ''}`}>Quantity (units)<input name="quantity" type="number" min="1" max="10000" step="1" value={quantity} onChange={(event) => { setQuantity(event.target.value); clearMissing('quantity'); }} required placeholder="e.g. 12" /></label></div>
-              <label className={`field-label ${missingFields.includes('locality') ? 'ai-missing' : ''}`}>Locality<select name="locality" value={locality} onChange={(event) => { setLocality(event.target.value); clearMissing('locality'); }} required><option value="">Select a locality</option>{localities.map((item) => <option key={item}>{item}</option>)}</select></label>
-              {modal.type === 'request' && <label className={`field-label ${missingFields.includes('urgency') ? 'ai-missing' : ''}`}>Urgency<select name="urgency" value={urgency} onChange={(event) => { setUrgency(event.target.value); clearMissing('urgency'); }} required><option value="">Select urgency</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option></select></label>}
+              <div className="form-row"><label className={`field-label ${missingFields.includes('category') ? 'ai-missing' : ''}`}>Item category<select name="category" value={category} onChange={(event) => { setCategory(event.target.value); markManualEdit('category'); }} required><option value="">Select a category</option>{categories.map((item) => <option key={item}>{item}</option>)}</select></label><label className={`field-label ${missingFields.includes('quantity') ? 'ai-missing' : ''}`}>Quantity (units)<input name="quantity" type="number" min="1" max="10000" step="1" value={quantity} onChange={(event) => { setQuantity(event.target.value); markManualEdit('quantity'); }} required placeholder="e.g. 12" /></label></div>
+              <label className={`field-label ${missingFields.includes('locality') ? 'ai-missing' : ''}`}>Locality<select name="locality" value={locality} onChange={(event) => { setLocality(event.target.value); markManualEdit('locality'); }} required><option value="">Select a locality</option>{localities.map((item) => <option key={item}>{item}</option>)}</select></label>
+              {modal.type === 'request' && <label className={`field-label ${missingFields.includes('urgency') ? 'ai-missing' : ''}`}>Urgency<select name="urgency" value={urgency} onChange={(event) => { setUrgency(event.target.value); markManualEdit('urgency'); }} required><option value="">Select urgency</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option></select></label>}
               {error && <p className="form-error"><AlertCircle size={15} />{error}</p>}
               <div className="modal-actions"><button type="button" className="btn btn-outline" onClick={close} disabled={busy}>Cancel</button><button className="btn btn-primary" disabled={busy}>{busy ? 'Saving…' : modal.type === 'donation' ? 'Add donation' : 'Create request'} <ArrowRight size={15} /></button></div>
             </form>

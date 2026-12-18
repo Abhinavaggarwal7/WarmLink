@@ -1,3 +1,5 @@
+import { cognitoConfig, expireSession, readSession, resolveAuthMode } from '../auth/cognito.js';
+
 export const localities = [
   'Gomti Nagar',
   'Aliganj',
@@ -22,18 +24,39 @@ export class ApiError extends Error {
 }
 
 async function post(action, fields = {}, onConnected) {
+  const mode = resolveAuthMode();
+  if (mode === 'misconfigured') {
+    throw new ApiError('Production authentication is not configured.', { code: 'configuration_error' });
+  }
+  let headers = { 'Content-Type': 'application/json' };
+  let target = '/api';
+  if (mode === 'cognito') {
+    let config;
+    try {
+      config = cognitoConfig();
+      const session = readSession();
+      if (!session) throw new Error('Your sign-in session has expired. Please sign in again.');
+      headers.Authorization = `Bearer ${session.accessToken}`;
+      target = `${config.apiBaseUrl}/api`;
+    } catch (error) {
+      expireSession();
+      throw new ApiError(error.message || 'Please sign in again to continue.', { status: 401, code: 'unauthorized' });
+    }
+  }
   let response;
   try {
-    response = await fetch('/api', {
+    response = await fetch(target, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ action, ...fields }),
     });
   } catch {
-    throw new ApiError('Could not reach the local API. Check that the Vite server is running and try again.');
+    throw new ApiError(mode === 'local'
+      ? 'Could not reach the local API. Check that the Vite server is running and try again.'
+      : 'Could not reach WarmLink. Check your connection and try again.');
   }
 
-  const connected = response.headers.get('X-WarmLink-Connected') === 'true';
+  const connected = response.headers.get('X-WarmLink-Connected') === 'true' || (mode === 'cognito' && response.ok);
   if (connected) onConnected?.();
 
   let payload;
@@ -55,8 +78,9 @@ async function post(action, fields = {}, onConnected) {
     });
   }
   if (!response.ok) {
+    if (mode === 'cognito' && response.status === 401) expireSession();
     const messages = {
-      401: 'Backend authentication failed. Check DEMO_KEY in frontend/.env.local.',
+      401: mode === 'cognito' ? 'Your sign-in session has expired. Please sign in again.' : 'Backend authentication failed. Check DEMO_KEY in frontend/.env.local.',
       409: payload.message || 'This record changed. The latest data has been refreshed.',
       503: payload.code === 'aws_session_expired'
         ? payload.message

@@ -1,12 +1,12 @@
 # WarmLink Lambda API
 
-This document describes the v2 backend and Phase 6 extraction actions in this repository. It uses the existing `WarmLink` DynamoDB table (partition key `id`, String; no sort key). Repository code and AWS deployment state are not verified against each other here. Bedrock extraction is disabled by default.
+The backend uses a `WarmLink` DynamoDB table with a String partition key `id` and no sort key. See [Cognito and API Gateway setup](../docs/COGNITO_SETUP.md) for authentication. Bedrock extraction requires `BEDROCK_ENABLED=true`.
 
-The React frontend calls the Lambda through the local Vite middleware with AWS SDK for JavaScript `InvokeCommand`. The middleware constructs a Function URL payload-format 2.0-shaped event and supplies `X-Demo-Key` server-side. It does not use a Function URL or API Gateway. See the root [README](../README.md) for local setup and current deployment status.
+In local development, the React frontend calls Lambda through the Vite middleware with AWS SDK for JavaScript `InvokeCommand`. The middleware creates a payload-format 2.0-shaped event and supplies `X-Demo-Key` server-side. Production is prepared for an API Gateway HTTP API JWT authorizer with payload format 2.0; the browser sends Cognito access tokens to API Gateway. Do not expose a public Lambda Function URL. See [manual Cognito and API Gateway setup](../docs/COGNITO_SETUP.md) for deployment steps.
 
 ## Invocation and response envelope
 
-Every POST event requires `X-Demo-Key`, matching the Lambda `DEMO_KEY` environment variable. A direct Lambda console event can use the same headers and an `action` in its JSON body.
+`AUTH_MODE` selects authentication. `local` requires `X-Demo-Key`, matching `DEMO_KEY`, and is for local Vite development. `cognito` requires API Gateway HTTP API payload format 2.0 and trusted JWT authorizer claims. Missing or unknown modes fail closed. A direct Lambda console event does not contain trusted Cognito claims and is not a valid production invocation.
 
 The handler returns:
 
@@ -15,6 +15,24 @@ The handler returns:
 ```
 
 Successful action data is inside the decoded `body`. Internal DynamoDB errors are logged in sanitized form and returned as a generic HTTP 500 response.
+
+## Authentication, roles, and ownership
+
+In Cognito mode, API Gateway's JWT authorizer validates token signature, issuer, expiry, and audience. Lambda requires `event.version == "2.0"`, reads `requestContext.authorizer.jwt.claims`, and checks configured `iss`, `client_id`, `token_use == "access"`, `exp`, and a non-empty `sub`. Lambda does not read role, owner, or user IDs from request bodies or headers. Lambda relies on API Gateway for JWT signature validation; restrict direct Lambda invocation to the configured API route so untrusted callers cannot fabricate authorizer context.
+
+The role is derived only from the signed `cognito:groups` claim. API Gateway can expose JWT claim values as strings, so Lambda accepts the groups claim as a native string array, a JSON-encoded array, or the bracketed string representation used by the HTTP API authorizer. An absent, empty, malformed, or unrecognized groups claim grants only the default `DONOR` role. Exact `NGO` and `COORDINATOR` entries are required for those roles. Only administrators assign the privileged groups. Browser group data only controls navigation; Lambda checks every action.
+
+Authentication rejections emit a sanitized `warmlink_auth_rejected` CloudWatch warning with a fixed failure reason and types of selected claims, never claim values, tokens, subject IDs, or request headers. Non-array group representations are logged by type and format only when normalized.
+
+| Role | Actions |
+| --- | --- |
+| `DONOR` | Snapshot, dashboard, own donations, create donation, donation extraction, own deliveries |
+| `NGO` | Snapshot, dashboard, own requests, create request, request extraction, related deliveries |
+| `COORDINATOR` | All operational reads and writes, matching, reservation, delivery confirmation |
+
+`seed_demo` is available only in `AUTH_MODE=local`, and remains omitted from the browser middleware allowlist. Production always forbids it.
+
+New Cognito donations/requests store `ownerSub` from the verified `sub`; new reservation deliveries copy `donorSub` and `ngoSub` from related records when those owners exist. Client-supplied owner/role fields are ignored. Donor/NGO snapshots and lists are filtered by owner; aggregate dashboard statistics remain community-wide while activity, urgency details and other users' rows are omitted. Coordinators see all records. Ownerless legacy records and historical deliveries are never assigned to users and remain coordinator-only. Filtering currently follows table scans, so it does not reduce DynamoDB read capacity and adds no index or schema migration.
 
 The `parse_donation` and `parse_request` actions use the same authenticated Lambda entry point. They do not construct the DynamoDB service or read/write records. Raw user text is validated locally by the Lambda and is never logged or passed to Bedrock; the model receives only recognized category, locality, quantity, unit, and urgency cues. Names, phone numbers, addresses, and arbitrary text/instructions are excluded from that evidence.
 
@@ -42,11 +60,11 @@ CloudWatch receives JSON extraction-stage diagnostics: action, invocation attemp
 
 ### `snapshot`
 
-Returns all frontend read views from one uncached, strongly consistent table scan. The response has `dashboard`, `donations`, `requests`, `matches`, and `deliveries` keys. The local frontend uses this action for initial load and refreshes. `dashboard`, `get_donations`, `get_requests`, `matches`, and `get_deliveries` remain available as individual backward-compatible read actions.
+Returns frontend read views from one uncached table snapshot. The response has `dashboard`, `donations`, `requests`, `matches`, and `deliveries` keys. Coordinators receive all records. Donors/NGOs receive only owned records and related deliveries, empty matches, and aggregate anonymous dashboard statistics. The local frontend uses this action for initial load and refreshes. `dashboard`, `get_donations`, `get_requests`, `matches`, and `get_deliveries` remain available with the same role restrictions.
 
 ### `dashboard`
 
-Request: `{"action":"dashboard"}`
+Request: `{"action":"dashboard"}`. Donor/NGO responses retain aggregate `stats` and `categoryBreakdown` but return empty `recentActivities` and `urgentRequirements` to avoid exposing names or other users' request details.
 
 The dashboard sums conserved donation balances, so delivery items are not counted a second time. `outstandingRequestedUnits` is the sum of unreserved `remainingQuantity`; `reservedUnits` and `deliveredUnits` come from donation balances. `unallocatedSurplusUnits` is retained as a compatibility alias for currently available inventory.
 
@@ -74,23 +92,23 @@ Category rows always include the supported categories. Activity and urgent-reque
 
 ### `get_donations` and `add_donation`
 
-`get_donations` returns `{"donations":[Donation,...]}`. Every donation includes the legacy `quantity`, `allocatedQuantity`, and `surplusQuantity` fields plus normalized `originalQuantity`, `availableQuantity`, `reservedQuantity`, `deliveredQuantity`, and `version`.
+`get_donations` returns `{"donations":[Donation,...]}`. Donors receive only their own donations, coordinators receive all donations, and NGOs are forbidden. Each row includes legacy `quantity`, `allocatedQuantity`, and `surplusQuantity` plus normalized `originalQuantity`, `availableQuantity`, `reservedQuantity`, `deliveredQuantity`, and `version`.
 
 ```json
 {"action":"add_donation","donor":"Asha Verma","category":"Blankets","quantity":12,"locality":"Gomti Nagar"}
 ```
 
-`add_donation` returns HTTP 201 with `{"donation":Donation}`. Its starting balances are original=12, available=12, reserved=0, delivered=0, version=0.
+`add_donation` returns HTTP 201 with `{"donation":Donation}` and is available to donors/coordinators. Cognito ownership comes from the verified principal, regardless of owner/role fields in the body. Starting balances are original=12, available=12, reserved=0, delivered=0, version=0.
 
 ### `get_requests` and `add_request`
 
-`get_requests` returns `{"requests":[Request,...]}`. Each request includes legacy `quantity` and `allocatedQuantity` plus normalized `requestedQuantity`, `remainingQuantity`, `reservedQuantity`, `fulfilledQuantity`, and `version`.
+`get_requests` returns `{"requests":[Request,...]}`. NGOs receive only their own requests, coordinators receive all requests, and donors are forbidden. Each row includes legacy `quantity` and `allocatedQuantity` plus normalized `requestedQuantity`, `remainingQuantity`, `reservedQuantity`, `fulfilledQuantity`, and `version`.
 
 ```json
 {"action":"add_request","ngo":"Sahara Community Shelter","category":"Blankets","quantity":20,"locality":"Gomti Nagar","urgency":"HIGH"}
 ```
 
-`add_request` returns HTTP 201 with `{"request":Request}`. It starts with remaining=20, reserved=0, fulfilled=0, version=0.
+`add_request` returns HTTP 201 with `{"request":Request}` and is available to NGOs/coordinators. Cognito ownership comes from the verified principal. It starts with remaining=20, reserved=0, fulfilled=0, version=0.
 
 ### `matches`
 
@@ -122,7 +140,7 @@ The maximum is 20 distinct donors per reservation. Each request updates every do
 
 ### `get_deliveries` and `deliver`
 
-`get_deliveries` returns one record per donor allocation, including `allocatedQuantity`, `deliveredQuantity`, `remainingDeliveryQuantity`, `status`, and `version`.
+`get_deliveries` returns one record per donor allocation, including `allocatedQuantity`, `deliveredQuantity`, `remainingDeliveryQuantity`, `status`, and `version`. Donors receive deliveries where their `donorSub` matches; NGOs receive those where `ngoSub` matches; coordinators receive all. Ownerless historical deliveries are coordinator-only. `deliver` is coordinator-only.
 
 ```json
 {"action":"deliver","deliveryId":"DELIVERY#<uuid>","quantity":4,"operationId":"<client-generated UUID reused on retry>"}
@@ -132,7 +150,7 @@ The maximum is 20 distinct donors per reservation. Each request updates every do
 
 ### `seed_demo`
 
-Request: `{"action":"seed_demo"}`. This action is intentionally omitted from the browser middleware allowlist. It conditionally inserts the deterministic fictional demo rows as one transaction and leaves rows already present unchanged. It does not reset or migrate data. It is intended only for a deliberately chosen direct Lambda test event.
+Request: `{"action":"seed_demo"}`. This action is omitted from the browser middleware allowlist and forbidden in Cognito production mode. In local mode it conditionally inserts the deterministic fictional demo rows as one transaction and leaves present rows unchanged. It does not reset or migrate data and is intended for a deliberately chosen local-mode test event.
 
 ## Data model and legacy compatibility
 
@@ -177,14 +195,24 @@ The client supplies a UUID operation ID. The transaction writes an operation mar
 - Reservation: one to 20 unique donation IDs, positive integer per-donor quantities; server verifies the total against current balances.
 - Delivery confirmation: positive integer quantity no greater than the delivery's current remainder.
 
-HTTP responses: 200 read/delivery/seed/extraction success; 201 create/reserve success; 400 invalid input; 401 bad or missing demo key; 404 missing entity; 405 wrong method; 409 stale/conflicting operation or inconsistent stored balances; 502 invalid model response; 503 disabled/unavailable extraction or BatchGet retry exhaustion; 504 inference timeout; 500 configuration or internal service error. Internal AWS messages are not returned to the caller.
+HTTP responses: 200 read/delivery/seed/extraction success; 201 create/reserve success; 400 invalid input; 401 missing/invalid authentication; 403 authenticated role lacks permission; 404 missing entity; 405 wrong method; 409 stale/conflicting operation or inconsistent stored balances; 502 invalid model response; 503 disabled/unavailable extraction or BatchGet retry exhaustion; 504 inference timeout; 500 configuration or internal service error. Internal AWS messages are not returned to the caller.
 
 ## Lambda configuration and IAM
 
-Required environment variables:
+For local development mode:
 
+- `AUTH_MODE=local`
 - `TABLE_NAME=WarmLink`
-- `DEMO_KEY=<high-entropy secret configured outside source control>`
+- `DEMO_KEY=<high-entropy local-only secret configured outside source control>`
+
+For production API Gateway mode:
+
+- `AUTH_MODE=cognito`
+- `TABLE_NAME=WarmLink`
+- `COGNITO_ISSUER=https://cognito-idp.<region>.amazonaws.com/<user-pool-id>`
+- `COGNITO_APP_CLIENT_ID=<public-app-client-id>`
+
+Production does not use `DEMO_KEY`; it will not accept it as a fallback. The HTTP API JWT authorizer must be configured with the same issuer and public app client ID and invoke Lambda using payload format 2.0. See the [manual deployment guide](../docs/COGNITO_SETUP.md) for Cognito, API Gateway, CORS, frontend variables, and restricted Lambda invocation configuration.
 
 Optional Bedrock environment variables:
 
@@ -221,6 +249,6 @@ This is a deployment instruction, not a change made by this task. If `BEDROCK_MO
 
 ## Manual deployment and verification notes
 
-Before using this frontend release, manually deploy the updated single file `backend/lambda_function.py` to the existing Lambda and retain its existing `TABLE_NAME`, `DEMO_KEY`, and DynamoDB permissions. The v2 service still needs `BatchGetItem`. Set `BEDROCK_MODEL_ID=amazon.nova-micro-v1:0` and leave `BEDROCK_ENABLED=false` initially. If you choose to enable real inference, add the model-scoped `bedrock:InvokeModel` statement above to the Lambda execution role, then set `BEDROCK_ENABLED=true` and deploy the Lambda configuration. The frontend release uses its existing Vite middleware and Lambda invoke configuration; there are no new AWS endpoints or resources.
+Before using this frontend release, deploy the updated single file `backend/lambda_function.py` to the existing Lambda and configure the chosen auth mode. In production set `AUTH_MODE=cognito`, `TABLE_NAME`, `COGNITO_ISSUER`, and `COGNITO_APP_CLIENT_ID`; create an API Gateway HTTP API JWT authorizer and route as described in the manual setup guide. Preserve the table-scoped DynamoDB actions above. Set `BEDROCK_MODEL_ID=amazon.nova-micro-v1:0` and keep `BEDROCK_ENABLED=false` unless you intentionally enable model use. If enabled, add the model-scoped `bedrock:InvokeModel` statement above. Deploy the frontend with the public Cognito/API URLs in the `VITE_` variables. No migration is required, but existing ownerless rows will be coordinator-only.
 
-For a manual smoke test, replace `<DEMO_KEY_PLACEHOLDER>` in the console input for `backend/test_events/parse_donation.json` or `parse_request.json` with the configured key without saving it to the repository, invoke the existing Lambda, and confirm a validated extraction response. These parse actions do not access DynamoDB. Enabling them sends one sanitized cue payload to Nova Micro per explicit request and may incur Bedrock charges. The browser middleware accepts `snapshot`, `reserve`, `deliver`, `parse_donation`, and `parse_request` with their allowlisted fields, but continues to reject `seed_demo`. No AWS calls or live model tests were performed by this change.
+For local mode only, a direct Lambda test event can include `X-Demo-Key` and use the placeholder templates in `backend/test_events/`; do not commit a real key into an event file. Cognito production events must come through API Gateway and its JWT authorizer. Offline tests use fake claims and do not validate live Cognito/API Gateway configuration. Bedrock tests are mocked and no live model request is part of this repository change.
