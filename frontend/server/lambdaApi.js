@@ -7,15 +7,18 @@ const EXPECTED_ORIGIN = 'http://127.0.0.1:5173';
 export const MAX_REQUEST_BYTES = 32 * 1024;
 
 const ACTION_FIELDS = Object.freeze({
+  snapshot: [],
   dashboard: [],
   get_donations: [],
+  parse_donation: ['text'],
   add_donation: ['donor', 'category', 'quantity', 'locality'],
   get_requests: [],
+  parse_request: ['text'],
   add_request: ['ngo', 'category', 'quantity', 'locality', 'urgency'],
   matches: [],
-  reserve: ['donationId', 'requestId'],
+  reserve: ['donationId', 'requestId', 'allocations', 'operationId'],
   get_deliveries: [],
-  deliver: ['deliveryId'],
+  deliver: ['deliveryId', 'quantity', 'operationId'],
 });
 
 function sendJson(res, statusCode, payload, connected = false) {

@@ -1,0 +1,9 @@
+{
+  "version": "2.0",
+  "routeKey": "POST /",
+  "rawPath": "/",
+  "headers": {"content-type": "application/json", "x-demo-key": "<DEMO_KEY_PLACEHOLDER>"},
+  "requestContext": {"http": {"method": "POST", "path": "/"}},
+  "body": "{\"action\":\"parse_donation\",\"text\":\"I want to donate 20 blankets in Gomti Nagar.\"}",
+  "isBase64Encoded": false
+}

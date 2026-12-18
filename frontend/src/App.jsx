@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { NavLink, Route, Routes, useLocation } from 'react-router-dom';
 import {
   AlertCircle,
@@ -14,10 +14,12 @@ import {
   LayoutDashboard,
   Leaf,
   MapPin,
+  Map as MapIcon,
   Menu,
   PackageCheck,
   Plus,
   Search,
+  Sparkles,
   SlidersHorizontal,
   Truck,
   X,
@@ -36,13 +38,11 @@ import {
   addDonation,
   addRequest,
   categories,
-  getDashboard,
-  getDeliveries,
-  getDonations,
-  getMatches,
-  getRequests,
+  getSnapshot,
   localities,
   markDelivered,
+  parseDonation,
+  parseRequest,
   reserveMatch,
 } from './services/api.js';
 
@@ -51,18 +51,31 @@ const NAV_ITEMS = [
   ['/donations', 'Donations', HeartHandshake],
   ['/requests', 'NGO requests', ClipboardList],
   ['/matches', 'Smart matches', GitCompareArrows],
+  ['/map', 'Relief map', MapIcon],
   ['/deliveries', 'Delivery tracker', Truck],
 ];
 
-const READERS = {
-  dashboard: getDashboard,
-  donations: getDonations,
-  requests: getRequests,
-  matches: getMatches,
-  deliveries: getDeliveries,
-};
+const ALL_DATA_KEYS = ['dashboard', 'donations', 'requests', 'matches', 'deliveries'];
+const LazyReliefMap = lazy(() => import('./map/ReliefMap.jsx'));
 
-const ALL_DATA_KEYS = Object.keys(READERS);
+class ReliefMapErrorBoundary extends Component {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (this.state.failed) {
+      return <section className="panel relief-route-error" role="alert"><MapIcon size={22} /><h2>Relief map could not load</h2><p>Reload this page to try loading the interactive map again. Your WarmLink data and other sections remain available.</p></section>;
+    }
+    return this.props.children;
+  }
+}
+
+function ReliefMapLoading() {
+  return <section className="panel relief-loading" role="status" aria-live="polite"><span className="relief-loading-icon"><MapIcon size={20} /></span><b>Preparing the relief map</b><p>Loading map tools and the current snapshot…</p><div className="relief-loading-bar" /></section>;
+}
 
 function formatDate(value) {
   const date = new Date(value);
@@ -99,11 +112,9 @@ function App() {
   }, []);
 
   const refreshKeys = useCallback(async (keys) => {
-    const updates = await Promise.all(keys.map(async (key) => [
-      key,
-      await READERS[key](markConnected),
-    ]));
-    setData((current) => ({ ...current, ...Object.fromEntries(updates) }));
+    const snapshot = await getSnapshot(markConnected);
+    const updates = Object.fromEntries(keys.map((key) => [key, snapshot[key]]));
+    setData((current) => ({ ...current, ...updates }));
     setRefreshIssue(null);
   }, [markConnected]);
 
@@ -112,12 +123,9 @@ function App() {
     setInitialLoading(true);
     setInitialError('');
     try {
-      const values = await Promise.all(ALL_DATA_KEYS.map(async (key) => [
-        key,
-        await READERS[key](markConnected),
-      ]));
+      const snapshot = await getSnapshot(markConnected);
       if (requestId === initialLoadId.current) {
-        setData(Object.fromEntries(values));
+        setData(snapshot);
         setInitialError('');
       }
     } catch (error) {
@@ -212,19 +220,24 @@ function App() {
     });
   };
 
-  const reserve = (match) => runMutation({
+  const reserve = (match, operationId) => runMutation({
     kind: 'reserve',
-    operation: () => reserveMatch(match.donation.id, match.request.id, markConnected),
+    operation: () => reserveMatch(
+      match.request.id,
+      match.allocations.map(({ donationId, allocatedQuantity }) => ({ donationId, quantity: allocatedQuantity })),
+      operationId,
+      markConnected,
+    ),
     refresh: ALL_DATA_KEYS,
-    success: 'Donation reserved. Track it in Delivery tracker.',
+    success: 'Allocation reserved. Track each donor delivery in Delivery tracker.',
     conflict: 'That match is no longer available. The latest data has been refreshed.',
   });
 
-  const deliver = (deliveryId) => runMutation({
+  const deliver = (deliveryId, quantity, operationId) => runMutation({
     kind: 'deliver',
-    operation: () => markDelivered(deliveryId, markConnected),
+    operation: () => markDelivered(deliveryId, quantity, operationId, markConnected),
     refresh: ['dashboard', 'donations', 'requests', 'deliveries'],
-    success: 'Delivery marked as complete.',
+    success: 'Delivered quantity confirmed.',
     conflict: 'This delivery has already changed. The latest data has been refreshed.',
   });
 
@@ -296,6 +309,7 @@ function App() {
             <Route path="/donations" element={<Donations donations={data.donations?.donations ?? []} open={setModal} />} />
             <Route path="/requests" element={<Requests requests={data.requests?.requests ?? []} open={setModal} />} />
             <Route path="/matches" element={<Matches matches={matches} open={setModal} mutating={mutation === 'reserve'} action={reserve} />} />
+            <Route path="/map" element={<ReliefMapErrorBoundary><Suspense fallback={<ReliefMapLoading />}><LazyReliefMap donations={data.donations?.donations ?? []} requests={data.requests?.requests ?? []} matches={matches} deliveries={data.deliveries?.deliveries ?? []} /></Suspense></ReliefMapErrorBoundary>} />
             <Route path="/deliveries" element={<Deliveries deliveries={data.deliveries?.deliveries ?? []} open={setModal} mutating={mutation === 'deliver'} action={deliver} />} />
           </Routes>
           <footer>
@@ -305,7 +319,7 @@ function App() {
         </div>
       </main>
 
-      {modal && <Modal modal={modal} close={() => setModal(null)} submit={submitForm} />}
+      {modal && <Modal modal={modal} close={() => setModal(null)} submit={submitForm} extract={(type, text) => (type === 'donation' ? parseDonation(text, markConnected) : parseRequest(text, markConnected))} />}
       {toast && (
         <div className={`toast ${toast.type}`} role={toast.type === 'error' ? 'alert' : 'status'}>
           <span>{toast.type === 'error' ? <AlertCircle size={17} /> : <Check size={17} />}</span>
@@ -364,6 +378,7 @@ function Overview({ dashboard, requests, open }) {
   }));
   const urgent = dashboard.urgentRequirements;
   const activities = dashboard.recentActivities;
+  const openRequestCount = requests.filter((request) => request.remainingQuantity > 0).length;
 
   return (
     <>
@@ -375,9 +390,11 @@ function Overview({ dashboard, requests, open }) {
       />
       <section className="stat-grid">
         <Stat label="Available to give" value={stats.availableDonationUnits} unit="units" hint="Across 6 localities" icon={HeartHandshake} tone="green" />
-        <Stat label="Still needed" value={stats.outstandingRequestedUnits} unit="units" hint={`${requests.filter((request) => request.status === 'OPEN').length} open NGO requests`} icon={ClipboardList} tone="orange" />
+        <Stat label="Still needed" value={stats.outstandingRequestedUnits} unit="units" hint={`${openRequestCount} open NGO ${openRequestCount === 1 ? 'request' : 'requests'}`} icon={ClipboardList} tone="orange" />
         <Stat label="Reserved for delivery" value={stats.reservedUnits} unit="units" hint="On the way to a shelter" icon={Truck} tone="blue" />
         <Stat label="Delivered" value={stats.deliveredUnits} unit="units" hint="Warmth, hand to hand" icon={PackageCheck} tone="gold" />
+        <Stat label="Fully fulfilled" value={stats.fullyFulfilledRequests} unit={stats.fullyFulfilledRequests === 1 ? 'request' : 'requests'} hint="All requested units delivered" icon={Check} tone="green" />
+        <Stat label="Partially fulfilled" value={stats.partiallyFulfilledRequests} unit={stats.partiallyFulfilledRequests === 1 ? 'request' : 'requests'} hint="Some units delivered; more needed" icon={ClipboardList} tone="orange" />
       </section>
 
       <div className="overview-grid">
@@ -403,7 +420,7 @@ function Overview({ dashboard, requests, open }) {
           {urgent.length ? urgent.slice(0, 3).map((request) => (
             <div className="urgent-row" key={request.id}>
               <span className="urgent-symbol"><AlertCircle size={17} /></span>
-              <div className="urgent-info"><b>{request.ngo}</b><span>{request.quantity} {request.category.toLowerCase()} · {request.locality}</span></div>
+              <div className="urgent-info"><b>{request.ngo}</b><span>{request.remainingQuantity} more {request.category.toLowerCase()} · {request.locality}</span></div>
               <ArrowUpRight size={15} className="muted" />
             </div>
           )) : <Empty icon={Check} title="No urgent needs" sub="All high priority needs are covered." />}
@@ -446,6 +463,16 @@ function Status({ value, label = value }) {
   return <span className={`status ${style}`}><i />{label}</span>;
 }
 
+function Progress({ value, label }) {
+  const progress = Math.max(0, Math.min(100, Number(value) || 0));
+  return <div className="progress-wrap" aria-label={label}>
+    <div className="progress-track" role="progressbar" aria-label={label} aria-valuemin="0" aria-valuemax="100" aria-valuenow={progress}>
+      <span className="progress-fill" style={{ width: `${progress}%` }} />
+    </div>
+    <span className="progress-value">{progress}%</span>
+  </div>;
+}
+
 function TableHeader({ title, sub, button, onClick }) {
   return <div className="table-heading"><div><h2>{title}</h2><p>{sub}</p></div>{button && <button className="btn btn-primary" onClick={onClick}><Plus size={16} />{button}</button>}</div>;
 }
@@ -459,14 +486,14 @@ function Donations({ donations, open }) {
     <>
       <Heading eyebrow="COMMUNITY CONTRIBUTIONS" title="Donations" sub="Every contribution brings a warmer night within reach." action={<button className="btn btn-primary" onClick={() => open({ type: 'donation' })}><Plus size={17} /> Add donation</button>} />
       <section className="panel table-panel">
-        <TableHeader title="All donations" sub={`${donations.length} contributions in the network`} button="Add donation" onClick={() => open({ type: 'donation' })} />
+        <TableHeader title="All donations" sub={`${donations.length} ${donations.length === 1 ? 'contribution' : 'contributions'} in the network`} button="Add donation" onClick={() => open({ type: 'donation' })} />
         <div className="toolbar">
           <label className="search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search donors, items or localities" /></label>
           <label className="filter"><SlidersHorizontal size={15} /><select value={filter} onChange={(event) => setFilter(event.target.value)}><option>All</option><option>AVAILABLE</option><option>RESERVED</option><option>DELIVERED</option></select></label>
         </div>
         <div className="table-scroll">
-          <table><thead><tr><th>DONOR</th><th>ITEM</th><th>QUANTITY</th><th>LOCALITY</th><th>DATE ADDED</th><th>STATUS</th></tr></thead>
-            <tbody>{rows.map((donation) => <tr key={donation.id}><td><span className="person"><span className="table-avatar">{donation.donor.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><b>{donation.donor}</b></span></td><td>{donation.category}</td><td><b>{donation.quantity}</b> units</td><td><span className="place"><MapPin size={14} />{donation.locality}</span></td><td>{formatDate(donation.createdAt)}</td><td><Status value={donation.status} /></td></tr>)}</tbody>
+          <table><thead><tr><th>DONOR</th><th>ITEM</th><th>ORIGINAL</th><th>AVAILABLE</th><th>RESERVED</th><th>DELIVERED</th><th>INVENTORY</th><th>LOCALITY</th><th>STATUS</th></tr></thead>
+            <tbody>{rows.map((donation) => <tr key={donation.id}><td><span className="person"><span className="table-avatar">{donation.donor.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><b>{donation.donor}</b></span></td><td>{donation.category}</td><td><b>{donation.originalQuantity ?? donation.quantity}</b> units</td><td>{donation.availableQuantity ?? donation.quantity}</td><td>{donation.reservedQuantity ?? donation.allocatedQuantity ?? 0}</td><td>{donation.deliveredQuantity ?? 0}</td><td><Progress value={((donation.reservedQuantity ?? 0) + (donation.deliveredQuantity ?? 0)) * 100 / (donation.originalQuantity ?? donation.quantity)} label={`Inventory allocated for ${donation.donor}`} /></td><td><span className="place"><MapPin size={14} />{donation.locality}</span></td><td><Status value={donation.status} /></td></tr>)}</tbody>
           </table>
           {!rows.length && <Empty icon={Search} title="No donations found" sub={donations.length ? 'Try another search or filter.' : 'New community donations will appear here.'} />}
         </div>
@@ -480,17 +507,17 @@ function Requests({ requests, open }) {
   const [locality, setLocality] = useState('All');
   const [urgency, setUrgency] = useState('All');
   const rows = requests.filter((request) => (category === 'All' || request.category === category) && (locality === 'All' || request.locality === locality) && (urgency === 'All' || request.urgency === urgency));
-  const openCount = requests.filter((request) => request.status === 'OPEN').length;
+  const openCount = requests.filter((request) => (request.remainingQuantity ?? request.quantity) > 0).length;
 
   return (
     <>
       <Heading eyebrow="NEEDS FROM THE FIELD" title="NGO requests" sub="Clear, local needs help the community respond with care." action={<button className="btn btn-primary" onClick={() => open({ type: 'request' })}><Plus size={17} /> New request</button>} />
       <section className="panel table-panel">
-        <div className="table-heading"><div><h2>Community needs</h2><p>{openCount} open requests · {requests.length} total</p></div></div>
+        <div className="table-heading"><div><h2>Community needs</h2><p>{openCount} open {openCount === 1 ? 'request' : 'requests'} · {requests.length} total</p></div></div>
         <div className="toolbar"><span className="filter-label"><SlidersHorizontal size={15} /> Filter by</span><Filter value={category} set={setCategory} options={['All', ...categories]} /><Filter value={locality} set={setLocality} options={['All', ...localities]} title="Localities" /><Filter value={urgency} set={setUrgency} options={['All', 'HIGH', 'MEDIUM', 'LOW']} title="Urgency" /></div>
         <div className="table-scroll">
-          <table><thead><tr><th>NGO / SHELTER</th><th>NEED</th><th>QUANTITY</th><th>LOCALITY</th><th>URGENCY</th><th>STATUS</th></tr></thead>
-            <tbody>{rows.map((request) => <tr key={request.id}><td><span className="person"><span className="table-avatar ngo-avatar">{request.ngo.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><b>{request.ngo}</b></span></td><td>{request.category}</td><td><b>{request.quantity}</b> units</td><td><span className="place"><MapPin size={14} />{request.locality}</span></td><td><span className={`urgency ${request.urgency.toLowerCase()}`}><i />{request.urgency}</span></td><td><Status value={request.status} /></td></tr>)}</tbody>
+          <table><thead><tr><th>NGO / SHELTER</th><th>NEED</th><th>REQUESTED</th><th>RESERVED</th><th>DELIVERED</th><th>REMAINING</th><th>FULFILMENT</th><th>LOCALITY</th><th>URGENCY</th><th>STATUS</th></tr></thead>
+            <tbody>{rows.map((request) => <tr key={request.id}><td><span className="person"><span className="table-avatar ngo-avatar">{request.ngo.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><b>{request.ngo}</b></span></td><td>{request.category}</td><td><b>{request.requestedQuantity ?? request.quantity}</b></td><td>{request.reservedQuantity ?? request.allocatedQuantity ?? 0}</td><td>{request.fulfilledQuantity ?? 0}</td><td><b>{request.remainingQuantity ?? request.quantity}</b></td><td><Progress value={(request.fulfilledQuantity ?? 0) * 100 / (request.requestedQuantity ?? request.quantity)} label={`Delivered fulfilment for ${request.ngo}`} /></td><td><span className="place"><MapPin size={14} />{request.locality}</span></td><td><span className={`urgency ${request.urgency.toLowerCase()}`}><i />{request.urgency}</span></td><td><Status value={request.status} /></td></tr>)}</tbody>
           </table>
           {!rows.length && <Empty icon={Search} title="No requests match" sub={requests.length ? 'Adjust the filters to see more needs.' : 'New NGO requests will appear here.'} />}
         </div>
@@ -504,32 +531,50 @@ function Filter({ value, set, options, title }) {
 }
 
 function Matches({ matches, action, open, mutating }) {
+  const location = useLocation();
+  useEffect(() => {
+    const requestId = location.state?.requestId;
+    if (!requestId) return;
+    const target = [...document.querySelectorAll('[data-match-request]')]
+      .find((element) => element.dataset.matchRequest === requestId);
+    target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [location.key, location.state, matches]);
+
   return (
     <>
       <Heading eyebrow="RULE-BASED RECOMMENDATIONS" title="Smart matches" sub="Thoughtful pairings based on urgency, quantity and locality." />
-      <div className="match-callout"><div className="callout-icon"><GitCompareArrows size={21} /></div><div><b>How matching works</b><p>Available donations are paired to open requests by category and quantity. High urgency and nearby localities rise to the top.</p></div><span className="match-count">{matches.length} compatible {matches.length === 1 ? 'match' : 'matches'}</span></div>
+      <div className="match-callout"><div className="callout-icon"><GitCompareArrows size={21} /></div><div><b>How matching works</b><p>Requests are planned by urgency, creation time and ID. For each request, the deterministic greedy allocator prefers same-locality stock, then an exact quantity, the smallest sufficient donation, or the largest partial contribution. Available balances are consumed once in this snapshot; the plan is explainable, not globally optimal.</p></div><span className="match-count">{matches.length} compatible {matches.length === 1 ? 'match' : 'matches'}</span></div>
       {matches.length ? (
         <div className="match-grid">
           {matches.map((match, index) => {
-            const { donation, request } = match;
+            const { request } = match;
+            const allocations = match.allocations || [{ donation: match.donation, donationId: match.donation.id, allocatedQuantity: match.allocatedQuantity, explanation: 'Compatible category and quantity' }];
+            const totalAllocated = match.totalAllocatedQuantity ?? match.allocatedQuantity;
+            const donorNames = allocations.map(({ donation }) => donation.donor).join(' + ');
             return (
-              <article className="panel match-card" key={`${donation.id}${request.id}`}>
-                <div className="match-card-top"><span className="match-index">RECOMMENDATION {String(index + 1).padStart(2, '0')}</span><span className={`urgency ${request.urgency.toLowerCase()}`}><i />{request.urgency}</span></div>
+              <article className="panel match-card" key={request.id} data-match-request={request.id}>
+                <div className="match-card-top"><span className="match-index">RECOMMENDATION {String(index + 1).padStart(2, '0')}</span><div className="match-badges"><span className={`match-status ${match.status === 'FULL_MATCH' ? 'full' : 'partial'}`}>{match.status === 'FULL_MATCH' ? 'FULL MATCH' : 'PARTIAL MATCH'}</span><span className={`urgency ${request.urgency.toLowerCase()}`}><i />{request.urgency}</span></div></div>
                 <div className="match-pair">
-                  <div className="pair-side"><span className="pair-label">DONATION</span><b>{donation.donor}</b><span>{donation.quantity} {donation.category.toLowerCase()}</span><small><MapPin size={13} />{donation.locality}</small></div>
+                  <div className="pair-side"><span className="pair-label">CONTRIBUTING DONORS · {allocations.length}</span><b>{donorNames}</b><span>{totalAllocated} {request.category.toLowerCase()} allocated</span><small><PackageCheck size={13} />{allocations.length} independent {allocations.length === 1 ? 'allocation' : 'allocations'}</small></div>
                   <span className="pair-arrow"><ArrowRight size={17} /></span>
-                  <div className="pair-side"><span className="pair-label">REQUEST</span><b>{request.ngo}</b><span>{match.allocatedQuantity} {request.category.toLowerCase()}</span><small><MapPin size={13} />{request.locality}</small></div>
+                  <div className="pair-side"><span className="pair-label">NGO REQUIREMENT</span><b>{request.ngo}</b><span>{request.requestedQuantity} requested · {request.remainingQuantity} still unreserved</span><small><MapPin size={13} />{request.locality}</small></div>
                 </div>
+                <div className="match-progress"><div><b>{match.fulfillmentPercentage}%</b><span>projected coverage including existing reservations</span></div><Progress value={match.fulfillmentPercentage} label={`Projected fulfilment for ${request.ngo}`} /></div>
+                <details className="allocation-details"><summary><ChevronDown size={14} /> Allocation breakdown ({allocations.length} {allocations.length === 1 ? 'donor' : 'donors'})</summary><div className="allocation-list">{allocations.map((allocation) => <div className="allocation-row" key={allocation.donationId}><span><b>{allocation.donation.donor}</b><small>{allocation.donation.locality} · {allocation.explanation}</small></span><strong>{allocation.allocatedQuantity} units</strong></div>)}</div></details>
                 <div className="reason-list">{match.explanations.map((reason) => <span key={reason}><Check size={14} />{reason}</span>)}</div>
                 <div className="match-footer">
-                  <span className="surplus">{match.surplusQuantity === 0 ? 'Exact fit' : `${match.surplusQuantity} surplus units remain`}</span>
-                  <button className="btn btn-primary btn-sm" disabled={mutating} onClick={() => open({
-                    type: 'confirm',
-                    title: 'Reserve this donation?',
-                    body: `${donation.donor}’s ${donation.category.toLowerCase()} donation will be reserved for ${request.ngo}. This donation and request will leave the available matches.`,
-                    confirmLabel: 'Reserve donation',
-                    action: () => action(match),
-                  })}>{mutating ? 'Reserving…' : 'Reserve donation'} <ArrowRight size={15} /></button>
+                  <span className="surplus">{match.remainingRequirement ? `${match.remainingRequirement} units remain after this plan` : 'All remaining units are covered'}</span>
+                  <button className="btn btn-primary btn-sm" disabled={mutating} onClick={() => {
+                    const operationId = window.crypto.randomUUID();
+                    open({
+                      type: 'confirm',
+                      title: 'Reserve this allocation?',
+                      body: `Reserve ${totalAllocated} ${request.category.toLowerCase()} across ${allocations.length} donor${allocations.length === 1 ? '' : 's'} for ${request.ngo}? The backend will recheck every quantity before saving the allocation.`,
+                      summary: allocations.map(({ donation, allocatedQuantity }) => ({ label: donation.donor, quantity: allocatedQuantity })),
+                      confirmLabel: 'Reserve allocation',
+                      action: () => action(match, operationId),
+                    });
+                  }}>{mutating ? 'Reserving…' : 'Reserve allocation'} <ArrowRight size={15} /></button>
                 </div>
               </article>
             );
@@ -549,19 +594,24 @@ function Deliveries({ deliveries, action, open, mutating }) {
       <section className="panel table-panel">
         <div className="table-heading"><div><h2>Deliveries</h2><p>{inTransit} in transit · {completed} completed</p></div><div className="delivery-legend"><span><i className="legend-dot transit" />In transit</span><span><i className="legend-dot done" />Delivered</span></div></div>
         <div className="table-scroll">
-          <table><thead><tr><th>DONOR → NGO</th><th>ITEM</th><th>ROUTE</th><th>RESERVED</th><th>STATUS</th><th>ACTION</th></tr></thead>
-            <tbody>{deliveries.map((delivery) => <tr key={delivery.id}><td><div className="route-people"><b>{delivery.donor}</b><ArrowRight size={13} /><b>{delivery.ngo}</b></div></td><td><b>{delivery.quantity}</b> {delivery.category.toLowerCase()}</td><td><span className="place">{delivery.pickupLocality}</span><span className="route-line">→ {delivery.destinationLocality}</span></td><td>{formatDate(delivery.reservedAt)}</td><td><Status value={delivery.status} label={delivery.status === 'RESERVED' ? 'IN TRANSIT' : delivery.status} /></td><td>{delivery.status === 'RESERVED' ? <button className="btn btn-outline btn-sm" disabled={mutating} onClick={() => open({
-              type: 'confirm',
-              title: 'Mark this delivery complete?',
-              body: `Confirm that ${delivery.quantity} ${delivery.category.toLowerCase()} have reached ${delivery.ngo} in ${delivery.destinationLocality}. This will fulfill the request and update totals.`,
-              confirmLabel: 'Mark delivered',
-              action: () => action(delivery.id),
-            })}><Check size={14} /> {mutating ? 'Saving…' : 'Mark delivered'}</button> : <span className="completed-label"><Check size={14} /> Complete</span>}</td></tr>)}</tbody>
+          <table><thead><tr><th>DONOR → NGO</th><th>ALLOCATED</th><th>DELIVERED</th><th>REMAINING</th><th>PROGRESS</th><th>ROUTE</th><th>RESERVED</th><th>STATUS</th><th>ACTION</th></tr></thead>
+            <tbody>{deliveries.map((delivery) => <tr key={delivery.id}><td><div className="route-people"><b>{delivery.donor}</b><ArrowRight size={13} /><b>{delivery.ngo}</b></div></td><td><b>{delivery.allocatedQuantity ?? delivery.quantity}</b> {delivery.category.toLowerCase()}</td><td>{delivery.deliveredQuantity ?? (delivery.status === 'DELIVERED' ? delivery.quantity : 0)}</td><td><b>{delivery.remainingDeliveryQuantity ?? (delivery.status === 'DELIVERED' ? 0 : delivery.quantity)}</b></td><td><Progress value={(delivery.deliveredQuantity ?? (delivery.status === 'DELIVERED' ? delivery.quantity : 0)) * 100 / (delivery.allocatedQuantity ?? delivery.quantity)} label={`Delivery progress for ${delivery.donor} to ${delivery.ngo}`} /></td><td><span className="place">{delivery.pickupLocality}</span><span className="route-line">→ {delivery.destinationLocality}</span></td><td>{formatDate(delivery.reservedAt)}</td><td><Status value={delivery.status} label={delivery.status === 'RESERVED' ? 'IN TRANSIT' : delivery.status} /></td><td>{delivery.status === 'RESERVED' ? <button className="btn btn-outline btn-sm" disabled={mutating} onClick={() => {
+              const operationId = window.crypto.randomUUID();
+              open({
+                type: 'delivery',
+                title: 'Confirm delivered units',
+                body: `${delivery.ngo} has received this ${delivery.category.toLowerCase()} allocation in ${delivery.destinationLocality}. Enter the units delivered in this confirmation.`,
+                maxQuantity: delivery.remainingDeliveryQuantity ?? delivery.quantity,
+                defaultQuantity: delivery.remainingDeliveryQuantity ?? delivery.quantity,
+                confirmLabel: 'Confirm delivery',
+                action: (quantity) => action(delivery.id, quantity, operationId),
+              });
+            }}><Check size={14} /> {mutating ? 'Saving…' : 'Confirm units'}</button> : <span className="completed-label"><Check size={14} /> Complete</span>}</td></tr>)}</tbody>
           </table>
           {!deliveries.length && <Empty icon={Truck} title="No deliveries yet" sub="Reserve a smart match to start tracking its journey." />}
         </div>
       </section>
-      <div className="delivery-note"><PackageCheck size={17} /><span>Marking a delivery complete updates the donation, fulfills the NGO request and refreshes dashboard totals.</span></div>
+      <div className="delivery-note"><PackageCheck size={17} /><span>Each donor allocation can be confirmed separately or in partial quantities. An NGO request is fulfilled only when every requested unit is delivered.</span></div>
     </>
   );
 }
@@ -570,9 +620,20 @@ function Empty({ icon: Icon, title, sub }) {
   return <div className="empty"><span><Icon size={20} /></span><b>{title}</b><p>{sub}</p></div>;
 }
 
-function Modal({ modal, close, submit }) {
+function Modal({ modal, close, submit, extract }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [name, setName] = useState('');
+  const [category, setCategory] = useState(categories[0]);
+  const [quantity, setQuantity] = useState('');
+  const [locality, setLocality] = useState(localities[0]);
+  const [urgency, setUrgency] = useState('MEDIUM');
+  const [missingFields, setMissingFields] = useState([]);
+  const [aiExpanded, setAiExpanded] = useState(false);
+  const [aiText, setAiText] = useState('');
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiError, setAiError] = useState('');
+  const [aiNotice, setAiNotice] = useState('');
 
   async function confirm() {
     if (busy) return;
@@ -588,24 +649,66 @@ function Modal({ modal, close, submit }) {
     }
   }
 
+  function clearMissing(field) {
+    setMissingFields((current) => current.filter((item) => item !== field));
+  }
+
+  async function extractDetails() {
+    if (aiBusy || !aiText.trim()) return;
+    setAiBusy(true);
+    setAiError('');
+    setAiNotice('');
+    try {
+      const result = await extract(modal.type, aiText.trim());
+      setCategory(result.category ?? '');
+      setQuantity(result.quantity == null ? '' : String(result.quantity));
+      setLocality(result.locality ?? '');
+      setUrgency(modal.type === 'request' ? result.urgency ?? '' : '');
+      setMissingFields(result.missingFields ?? []);
+      setAiNotice(result.clarificationRequired
+        ? 'Please clarify one item category per donation or request, then extract again.'
+        : 'Review the extracted fields below and complete any highlighted information before submitting.');
+    } catch (requestError) {
+      setAiError(requestError.message || 'AI extraction is unavailable. You can enter the form manually.');
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
   async function send(event) {
     event.preventDefault();
     setError('');
     const form = new FormData(event.currentTarget);
     const quantity = Number(form.get('quantity'));
-    const name = String(form.get('name') || '').trim();
+    if (modal.type === 'delivery') {
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > modal.maxQuantity) {
+        setError(`Enter a whole number between 1 and ${modal.maxQuantity}.`);
+        return;
+      }
+      setBusy(true);
+      try {
+        const completed = await modal.action(quantity);
+        if (completed) close();
+      } catch (requestError) {
+        setError(requestError.message || 'The request could not be completed.');
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    const submittedName = String(form.get('name') || '').trim();
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10000) {
       setError('Enter a whole number between 1 and 10,000.');
       return;
     }
-    if (!name || name.length > (modal.type === 'donation' ? 80 : 100)) {
+    if (!submittedName || submittedName.length > (modal.type === 'donation' ? 80 : 100)) {
       setError(`Enter a name of at most ${modal.type === 'donation' ? 80 : 100} characters.`);
       return;
     }
 
     const payload = modal.type === 'donation'
-      ? { donor: name, category: form.get('category'), quantity, locality: form.get('locality') }
-      : { ngo: name, category: form.get('category'), quantity, locality: form.get('locality'), urgency: form.get('urgency') };
+      ? { donor: submittedName, category: form.get('category'), quantity, locality: form.get('locality') }
+      : { ngo: submittedName, category: form.get('category'), quantity, locality: form.get('locality'), urgency: form.get('urgency') };
 
     setBusy(true);
     try {
@@ -619,16 +722,28 @@ function Modal({ modal, close, submit }) {
   }
 
   return (
-    <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && !busy && close()}>
-      <section className="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-        <button className="icon-btn modal-close" onClick={close} aria-label="Close" disabled={busy}><X size={19} /></button>
+    <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && !busy && !aiBusy && close()}>
+      <section className={`modal ${modal.type === 'donation' || modal.type === 'request' ? 'modal-ai' : ''}`} role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <button className="icon-btn modal-close" onClick={close} aria-label="Close" disabled={busy || aiBusy}><X size={19} /></button>
         {modal.type === 'confirm' ? (
           <>
             <span className="modal-symbol warning"><AlertCircle size={21} /></span>
             <h2 id="modal-title">{modal.title}</h2>
             <p className="modal-copy">{modal.body}</p>
+            {modal.summary && <div className="confirm-summary">{modal.summary.map((row, index) => <div key={`${row.label}-${index}`}><span>{row.label}</span><b>{row.quantity} units</b></div>)}</div>}
             {error && <p className="form-error"><AlertCircle size={15} />{error}</p>}
             <div className="modal-actions"><button className="btn btn-outline" onClick={close} disabled={busy}>Cancel</button><button className="btn btn-danger" onClick={confirm} disabled={busy}>{busy ? 'Saving…' : modal.confirmLabel || 'Confirm'}</button></div>
+          </>
+        ) : modal.type === 'delivery' ? (
+          <>
+            <span className="modal-symbol warning"><PackageCheck size={21} /></span>
+            <h2 id="modal-title">{modal.title}</h2>
+            <p className="modal-copy">{modal.body}</p>
+            <form onSubmit={send}>
+              <label className="field-label">Units delivered<input name="quantity" type="number" min="1" max={modal.maxQuantity} step="1" defaultValue={modal.defaultQuantity} required /></label>
+              {error && <p className="form-error"><AlertCircle size={15} />{error}</p>}
+              <div className="modal-actions"><button type="button" className="btn btn-outline" onClick={close} disabled={busy}>Cancel</button><button className="btn btn-primary" disabled={busy}>{busy ? 'Saving…' : modal.confirmLabel} <Check size={15} /></button></div>
+            </form>
           </>
         ) : (
           <>
@@ -636,10 +751,30 @@ function Modal({ modal, close, submit }) {
             <h2 id="modal-title">{modal.type === 'donation' ? 'Add a donation' : 'Create an NGO request'}</h2>
             <p className="modal-copy">{modal.type === 'donation' ? 'Tell the community what you can share.' : 'Let nearby donors know what your community needs.'}</p>
             <form onSubmit={send}>
-              <label className="field-label">{modal.type === 'donation' ? 'Donor display name' : 'NGO / shelter name'}<input name="name" required maxLength={modal.type === 'donation' ? 80 : 100} placeholder={modal.type === 'donation' ? 'e.g. Asha Verma' : 'e.g. Sahara Community Shelter'} /></label>
-              <div className="form-row"><label className="field-label">Item category<select name="category" required>{categories.map((category) => <option key={category}>{category}</option>)}</select></label><label className="field-label">Quantity (units)<input name="quantity" type="number" min="1" max="10000" step="1" required placeholder="e.g. 12" /></label></div>
-              <label className="field-label">Locality<select name="locality" required>{localities.map((locality) => <option key={locality}>{locality}</option>)}</select></label>
-              {modal.type === 'request' && <label className="field-label">Urgency<select name="urgency" defaultValue="MEDIUM"><option>HIGH</option><option>MEDIUM</option><option>LOW</option></select></label>}
+              <section className="ai-assist" aria-label="AI assisted form filling">
+                <button type="button" className="ai-assist-toggle" aria-expanded={aiExpanded} onClick={() => setAiExpanded((value) => !value)}>
+                  <span className="ai-sparkle"><Sparkles size={16} /></span><span><b>Fill with AI</b><small>English, Hindi or Hinglish</small></span><ChevronDown className={aiExpanded ? 'expanded' : ''} size={16} />
+                </button>
+                {aiExpanded && <div className="ai-assist-content">
+                  <p>Describe one item and locality. Avoid names, phone numbers, or address details; only recognized form cues are sent for extraction.</p>
+                  <div className="ai-examples" aria-label="Example descriptions">
+                    <button type="button" onClick={() => { setAiText('I want to donate 20 blankets in Gomti Nagar.'); setAiError(''); }}>English donation</button>
+                    <button type="button" onClick={() => { setAiText('Mere paas 15 kambal hain Chowk mein.'); setAiError(''); }}>Hinglish donation</button>
+                    <button type="button" onClick={() => { setAiText('हमें अलीगंज में 30 जैकेट की जरूरत है।'); setAiError(''); }}>Hindi request</button>
+                    <button type="button" onClick={() => { setAiText('Our shelter urgently needs 25 sweaters in Hazratganj.'); setAiError(''); }}>English request</button>
+                  </div>
+                  <label className="ai-text-label" htmlFor="ai-description">Short description</label>
+                  <textarea id="ai-description" value={aiText} maxLength={500} rows={3} placeholder="Describe the item, quantity and locality…" onChange={(event) => { setAiText(event.target.value); setAiError(''); }} />
+                  <div className="ai-action-row"><small>{aiText.length}/500 characters · No automatic submission</small><button type="button" className="btn btn-primary btn-sm" onClick={extractDetails} disabled={aiBusy || !aiText.trim()}><Sparkles size={14} />{aiBusy ? 'Extracting…' : 'Extract details'}</button></div>
+                  {aiBusy && <p className="ai-loading" role="status" aria-live="polite"><span />Reading the description…</p>}
+                  {aiError && <p className="ai-error" role="alert"><AlertCircle size={14} />{aiError}</p>}
+                  {aiNotice && <p className="ai-notice" role="status">{aiNotice}</p>}
+                </div>}
+              </section>
+              <label className="field-label">{modal.type === 'donation' ? 'Donor display name' : 'NGO / shelter name'}<input name="name" value={name} onChange={(event) => setName(event.target.value)} required maxLength={modal.type === 'donation' ? 80 : 100} placeholder={modal.type === 'donation' ? 'e.g. Asha Verma' : 'e.g. Sahara Community Shelter'} /></label>
+              <div className="form-row"><label className={`field-label ${missingFields.includes('category') ? 'ai-missing' : ''}`}>Item category<select name="category" value={category} onChange={(event) => { setCategory(event.target.value); clearMissing('category'); }} required><option value="">Select a category</option>{categories.map((item) => <option key={item}>{item}</option>)}</select></label><label className={`field-label ${missingFields.includes('quantity') ? 'ai-missing' : ''}`}>Quantity (units)<input name="quantity" type="number" min="1" max="10000" step="1" value={quantity} onChange={(event) => { setQuantity(event.target.value); clearMissing('quantity'); }} required placeholder="e.g. 12" /></label></div>
+              <label className={`field-label ${missingFields.includes('locality') ? 'ai-missing' : ''}`}>Locality<select name="locality" value={locality} onChange={(event) => { setLocality(event.target.value); clearMissing('locality'); }} required><option value="">Select a locality</option>{localities.map((item) => <option key={item}>{item}</option>)}</select></label>
+              {modal.type === 'request' && <label className={`field-label ${missingFields.includes('urgency') ? 'ai-missing' : ''}`}>Urgency<select name="urgency" value={urgency} onChange={(event) => { setUrgency(event.target.value); clearMissing('urgency'); }} required><option value="">Select urgency</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option></select></label>}
               {error && <p className="form-error"><AlertCircle size={15} />{error}</p>}
               <div className="modal-actions"><button type="button" className="btn btn-outline" onClick={close} disabled={busy}>Cancel</button><button className="btn btn-primary" disabled={busy}>{busy ? 'Saving…' : modal.type === 'donation' ? 'Add donation' : 'Create request'} <ArrowRight size={15} /></button></div>
             </form>

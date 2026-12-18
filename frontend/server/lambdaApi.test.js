@@ -118,6 +118,18 @@ describe('Vite Lambda API middleware', () => {
     });
   });
 
+  it('allows the uncached consolidated frontend snapshot action', async () => {
+    let forwarded;
+    const app = await setup({ invoke: async ({ event }) => {
+      forwarded = JSON.parse(event.body);
+      return lambdaResponse(200, { dashboard: {}, donations: {}, requests: {}, matches: {}, deliveries: {} });
+    } });
+    const result = await app.request({ body: { action: 'snapshot' } });
+    assert.equal(result.status, 200);
+    assert.deepEqual(forwarded, { action: 'snapshot' });
+    assert.deepEqual(Object.keys(result.body).sort(), ['dashboard', 'deliveries', 'donations', 'matches', 'requests']);
+  });
+
   it('forwards donation and request creation payloads with their application status', async () => {
     const bodies = [];
     const app = await setup({ invoke: async ({ event }) => {
@@ -136,15 +148,52 @@ describe('Vite Lambda API middleware', () => {
     assert.deepEqual(bodies[1], { action: 'add_request', ngo: 'Demo NGO', category: 'Blankets', quantity: 3, locality: 'Chowk', urgency: 'HIGH' });
   });
 
-  it('forwards successful reservation, conflicts and delivery confirmation statuses', async () => {
+  it('forwards only the explicit extraction text for donation and request parsing', async () => {
+    const bodies = [];
     const app = await setup({ invoke: async ({ event }) => {
-      const action = JSON.parse(event.body).action;
+      bodies.push(JSON.parse(event.body));
+      return lambdaResponse(200, { category: null, quantity: 20, locality: 'Chowk', urgency: null, missingFields: ['category'] });
+    } });
+    const text = 'I have 20 blankets in Chowk';
+    const donation = await app.request({ body: { action: 'parse_donation', text } });
+    const request = await app.request({ body: { action: 'parse_request', text } });
+
+    assert.equal(donation.status, 200);
+    assert.equal(request.status, 200);
+    assert.deepEqual(bodies, [
+      { action: 'parse_donation', text },
+      { action: 'parse_request', text },
+    ]);
+    const rejected = await app.request({ body: { action: 'parse_donation', text, donor: 'not allowed' } });
+    assert.equal(rejected.status, 400);
+  });
+
+  it('forwards successful reservation, conflicts and delivery confirmation statuses', async () => {
+    const forwarded = [];
+    const app = await setup({ invoke: async ({ event }) => {
+      const body = JSON.parse(event.body);
+      forwarded.push(body);
+      const action = body.action;
       if (action === 'reserve') return lambdaResponse(201, { delivery: { id: 'DELIVERY#1', status: 'RESERVED' } });
       if (action === 'matches') return lambdaResponse(409, { error: 'request_error', message: 'Donation or request was reserved by another action' });
       return lambdaResponse(200, { delivery: { id: 'DELIVERY#1', status: 'DELIVERED' } });
     } });
 
     assert.equal((await app.request({ body: { action: 'reserve', donationId: 'DONATION#1', requestId: 'REQUEST#1' } })).status, 201);
+    const reservation = {
+      action: 'reserve',
+      requestId: 'REQUEST#2',
+      operationId: '4f8d536b-6c64-4232-a6f2-cd4552f99bc4',
+      allocations: [{ donationId: 'DONATION#2', quantity: 12 }, { donationId: 'DONATION#3', quantity: 8 }],
+    };
+    assert.equal((await app.request({ body: reservation })).status, 201);
+    const delivery = {
+      action: 'deliver', deliveryId: 'DELIVERY#1', quantity: 3,
+      operationId: '9f91b53d-2536-49d6-a475-a4dfebf1c31f',
+    };
+    assert.equal((await app.request({ body: delivery })).status, 200);
+    assert.deepEqual(forwarded[1], reservation);
+    assert.deepEqual(forwarded[2], delivery);
     const conflict = await app.request({ body: { action: 'matches' } });
     assert.equal(conflict.status, 409);
     assert.equal(conflict.body.message, 'Donation or request was reserved by another action');

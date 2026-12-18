@@ -85,6 +85,7 @@ function read(action, onConnected) {
 }
 
 export const getDashboard = (onConnected) => read('dashboard', onConnected);
+export const getSnapshot = (onConnected) => read('snapshot', onConnected);
 export const getDonations = (onConnected) => read('get_donations', onConnected);
 export const getRequests = (onConnected) => read('get_requests', onConnected);
 export const getMatches = (onConnected) => read('matches', onConnected);
@@ -92,5 +93,7 @@ export const getDeliveries = (onConnected) => read('get_deliveries', onConnected
 
 export const addDonation = (data, onConnected) => post('add_donation', data, onConnected);
 export const addRequest = (data, onConnected) => post('add_request', data, onConnected);
-export const reserveMatch = (donationId, requestId, onConnected) => post('reserve', { donationId, requestId }, onConnected);
-export const markDelivered = (deliveryId, onConnected) => post('deliver', { deliveryId }, onConnected);
+export const parseDonation = (text, onConnected) => post('parse_donation', { text }, onConnected);
+export const parseRequest = (text, onConnected) => post('parse_request', { text }, onConnected);
+export const reserveMatch = (requestId, allocations, operationId, onConnected) => post('reserve', { requestId, allocations, operationId }, onConnected);
+export const markDelivered = (deliveryId, quantity, operationId, onConnected) => post('deliver', { deliveryId, quantity, operationId }, onConnected);
