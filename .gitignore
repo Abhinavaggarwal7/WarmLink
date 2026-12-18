@@ -7,6 +7,15 @@ dist/
 .env.*
 !.env.example
 
+# Local cloud credentials and private keys
+.aws/
+credentials
+credentials.*
+*.pem
+*.key
+*.p12
+*.pfx
+
 # Python
 __pycache__/
 *.py[cod]

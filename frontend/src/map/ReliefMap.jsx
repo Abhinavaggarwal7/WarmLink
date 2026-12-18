@@ -10,12 +10,14 @@ import {
   FilterX,
   GitCompareArrows,
   Layers3,
+  List,
   MapPin,
   PackageCheck,
   Truck,
 } from 'lucide-react';
 import { categories } from '../services/api.js';
 import { LUCKNOW_CENTER, LOCALITY_CENTERS, MAP_LOCALITIES } from './localityCoordinates.js';
+import { OPENSTREETMAP_TILE_OPTIONS, OPENSTREETMAP_TILE_URL } from './tileConfig.js';
 import {
   aggregateReliefData,
   DEFAULT_MAP_FILTERS,
@@ -108,6 +110,7 @@ export default function ReliefMap({ donations, requests, matches, deliveries }) 
   const [mapError, setMapError] = useState('');
   const [tileFailure, setTileFailure] = useState(false);
   const [tilesLoaded, setTilesLoaded] = useState(false);
+  const [manualListFallback, setManualListFallback] = useState(false);
   const [filters, setFilters] = useState({ ...DEFAULT_MAP_FILTERS });
   const [selectedLocality, setSelectedLocality] = useState('');
   const [selectedMatchId, setSelectedMatchId] = useState('');
@@ -132,6 +135,8 @@ export default function ReliefMap({ donations, requests, matches, deliveries }) 
     ?? null;
   const markerLocalities = useMemo(() => mapLocalities.filter(hasMapActivity), [mapLocalities]);
   const selectedMatch = aggregated.visible.matches.find(({ request }) => request.id === selectedMatchId) ?? null;
+  const mapUnavailable = Boolean(mapError || tileFailure);
+  const showLocalityList = mapUnavailable || manualListFallback;
 
   useEffect(() => {
     if (activeLocality && selectedLocality !== activeLocality.locality) setSelectedLocality(activeLocality.locality);
@@ -165,10 +170,7 @@ export default function ReliefMap({ donations, requests, matches, deliveries }) 
         });
         instance.fitBounds(L.latLngBounds(cityPoints), { padding: [54, 54], maxZoom: 12.5, animate: false });
         L.control.zoom({ position: 'topright' }).addTo(instance);
-        tileLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-          maxZoom: 19,
-          attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap contributors</a>',
-        });
+        tileLayer = L.tileLayer(OPENSTREETMAP_TILE_URL, OPENSTREETMAP_TILE_OPTIONS);
         tileLayer.on('tileerror', () => {
           setTileFailure(true);
           tileLayer.remove();
@@ -275,6 +277,12 @@ export default function ReliefMap({ donations, requests, matches, deliveries }) 
     return () => overlays.clearLayers();
   }, [map, markerLocalities, aggregated.localities, activeLocality, selectedMatch, filters.includeMatches, tileFailure, mapError]);
 
+  useEffect(() => {
+    if (!map || showLocalityList) return undefined;
+    const frame = window.requestAnimationFrame(() => map.invalidateSize({ pan: false }));
+    return () => window.cancelAnimationFrame(frame);
+  }, [map, showLocalityList]);
+
   const fitResults = useCallback(() => {
     const currentMap = mapRef.current;
     if (!currentMap) return;
@@ -331,7 +339,7 @@ export default function ReliefMap({ donations, requests, matches, deliveries }) 
           <label className="relief-select"><span>Category</span><select value={filters.category} onChange={(event) => updateFilter('category', event.target.value)}><option value="All">All categories</option>{categories.map((category) => <option key={category}>{category}</option>)}</select><ChevronDown size={14} /></label>
           <label className="relief-select"><span>Locality</span><select value={filters.locality} onChange={(event) => updateFilter('locality', event.target.value)}><option value="All">All localities</option>{MAP_LOCALITIES.map((locality) => <option key={locality}>{locality}</option>)}</select><ChevronDown size={14} /></label>
           <label className="relief-select"><span>Urgency</span><select value={filters.urgency} onChange={(event) => updateFilter('urgency', event.target.value)}><option value="All">All urgency levels</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option></select><ChevronDown size={14} /></label>
-          <button type="button" className="btn btn-outline btn-sm relief-fit" onClick={fitResults} disabled={!map || Boolean(mapError || tileFailure)}><Crosshair size={14} /> Fit map to results</button>
+          <button type="button" className="btn btn-outline btn-sm relief-fit" onClick={fitResults} disabled={!map || mapUnavailable || manualListFallback}><Crosshair size={14} /> Fit map to results</button>
         </div>
         <div className="relief-layer-toggles">
           <LayerToggle label="Available donations" checked={filters.includeDonations} onChange={(value) => updateFilter('includeDonations', value)} tone="supply" />
@@ -343,14 +351,14 @@ export default function ReliefMap({ donations, requests, matches, deliveries }) 
 
       <div className="relief-map-grid">
         <section className="panel relief-map-panel">
-          <div className="relief-map-topline"><div><h2>Winter relief across Lucknow</h2><p>Hover for a summary or select a marker for the locality breakdown.</p></div><span className="relief-map-count">{markerLocalities.length} {markerLocalities.length === 1 ? 'locality' : 'localities'}</span></div>
-          <div className={`relief-map-canvas-wrap ${mapError || tileFailure ? 'with-fallback' : ''}`}>
-            <div className="relief-map-canvas" ref={mapHost} aria-label="Interactive map of relief supply and demand in Lucknow" style={mapError || tileFailure ? { display: 'none' } : undefined} />
-            {!(mapError || tileFailure || tilesLoaded) && <div className="relief-map-loading-overlay" role="status" aria-live="polite"><span className="relief-loading-icon"><MapPin size={17} /></span><b>{map ? 'Loading OpenStreetMap tiles' : 'Loading interactive map'}</b><span>The locality details remain available while the map loads.</span></div>}
-            {!(mapError || tileFailure) && !markerLocalities.length && <div className="relief-map-empty"><CircleHelp size={19} /><b>{Object.values(filters).some((value) => typeof value === 'boolean' && value) ? 'No locations match these filters' : 'All map layers are hidden'}</b><span>Turn on a layer or adjust the filters to see locality markers.</span></div>}
-            {(mapError || tileFailure) && <MapFallback
-              title={tileFailure ? 'Map tiles unavailable' : 'Interactive map unavailable'}
-              error={mapError || 'OpenStreetMap tiles could not be loaded. Snapshot data remains available in this locality list.'}
+          <div className="relief-map-topline"><div><h2>Winter relief across Lucknow</h2><p>Hover for a summary or select a marker for the locality breakdown.</p></div><div className="relief-map-topline-actions"><button type="button" className="relief-list-toggle" onClick={() => setManualListFallback((current) => !current)} disabled={mapUnavailable} aria-pressed={showLocalityList}>{manualListFallback ? <MapPin size={13} /> : <List size={13} />}{mapUnavailable ? 'Locality list active' : manualListFallback ? 'Show interactive map' : 'Use locality list'}</button><span className="relief-map-count">{markerLocalities.length} {markerLocalities.length === 1 ? 'locality' : 'localities'}</span></div></div>
+          <div className={`relief-map-canvas-wrap ${showLocalityList ? 'with-fallback' : ''}`}>
+            <div className="relief-map-canvas" ref={mapHost} aria-label="Interactive map of relief supply and demand in Lucknow" style={showLocalityList ? { display: 'none' } : undefined} />
+            {!(showLocalityList || tilesLoaded) && <div className="relief-map-loading-overlay" role="status" aria-live="polite"><span className="relief-loading-icon"><MapPin size={17} /></span><b>{map ? 'Loading OpenStreetMap tiles' : 'Loading interactive map'}</b><span>The locality details remain available while the map loads.</span></div>}
+            {!showLocalityList && !markerLocalities.length && <div className="relief-map-empty"><CircleHelp size={19} /><b>{Object.values(filters).some((value) => typeof value === 'boolean' && value) ? 'No locations match these filters' : 'All map layers are hidden'}</b><span>Turn on a layer or adjust the filters to see locality markers.</span></div>}
+            {showLocalityList && <MapFallback
+              title={tileFailure ? 'Map tiles unavailable' : mapError ? 'Interactive map unavailable' : 'Locality list view'}
+              error={mapError || (tileFailure ? 'OpenStreetMap tiles could not be loaded. Snapshot data remains available in this locality list.' : 'The interactive map is hidden. Choose “Show interactive map” to return to it.')}
               localities={markerLocalities}
               unknown={{ ...aggregated.unknown, recordCount: aggregated.visualization.unknownRecordCount }}
               selectedLocality={activeLocality?.locality}
@@ -360,6 +368,7 @@ export default function ReliefMap({ donations, requests, matches, deliveries }) 
               onChooseMatch={chooseMatch}
             />}
           </div>
+          {showLocalityList && <div className="relief-fallback-attribution"><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">&copy; OpenStreetMap contributors</a></div>}
           <MapLegend />
           {selectedMatch && <div className="relief-link-note"><GitCompareArrows size={14} /><span>Dashed lines show approximate allocation links between localities, not actual driving routes.</span></div>}
           <div className="relief-map-footer"><a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noreferrer">Report a map issue <ArrowRight size={12} /></a></div>
